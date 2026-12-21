@@ -304,6 +304,8 @@ impl App {
         server: &mut AppServerSession,
         event: Event,
     ) -> Result<()> {
+        #[cfg(unix)]
+        let source = self.threads.dots.source(&event);
         match event {
             Event::IdentityChanged(id) => {
                 self.forget_dot_login(tui, server, id).await?;
@@ -912,7 +914,7 @@ impl App {
             #[cfg(unix)]
             self.threads
                 .dots
-                .observe(self.chat_widget.dot_room.as_deref());
+                .observe(self.chat_widget.dot_room.as_deref(), source);
         }
         tui.frame_requester().schedule_frame();
         Ok(())
@@ -923,6 +925,8 @@ impl App {
             return;
         }
         if let Some(room) = self.threads.dots.room.as_mut() {
+            #[cfg(unix)]
+            self.threads.dots.hook.park(room.generation);
             room.previews.pause();
             room.links.automations = Default::default();
             room.sync.blur();

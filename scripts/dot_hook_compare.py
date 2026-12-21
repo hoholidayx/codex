@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import http.server
 import json
+import re
 import select
 import socket
 import subprocess as sp
@@ -328,8 +329,13 @@ screen_reader_detection_done = true
                     p.send("\x1b[1;1R")
                 if "\x1b[c" in raw:
                     p.send("\x1b[?1;2c")
-                assert "dot.snapshot" not in raw
+                assert "dot.snapshot" not in raw and "dot.inactive" not in raw
                 st.feed(raw)
+
+        def check_transcript(count):
+            markers = ["N1A-MOCK-ROOM", "MISSED-2", "DELIVERED-3", "RECONNECT-4"]
+            found = re.findall("|".join(map(re.escape, markers)), " ".join(s.display))
+            assert found == markers[:count], found
 
         try:
             read(3)
@@ -338,17 +344,49 @@ screen_reader_detection_done = true
             p.send("/dot")
             read(0.5)
             assert "open your Dot" in " ".join(s.display)
+            assert not select.select([listener], [], [], 0)[0], "connected before /dot"
             p.send("\r")
             read(3)
-            assert "N1A-MOCK-ROOM" in " ".join(s.display)
+            check_transcript(1)
             assert connected.is_set()
             if enabled:
                 conn, _ = listener.accept()
                 conn.settimeout(2)
                 stream = conn.makefile("rb")
-                first = json.loads(stream.readline())
-                assert first["version"] == 1 and first["event"] == "dot.snapshot"
-                assert first["dot_id"] == "dot" and first["room_id"] == room
+                sequence = 0
+                generation = None
+                is_parked = False
+
+                def receive():
+                    nonlocal sequence, generation, is_parked
+                    event = json.loads(stream.readline())
+                    assert event["version"] == 2 and event["sequence"] > sequence
+                    sequence = event["sequence"]
+                    source = event["origin"]["source"]
+                    if generation is None:
+                        assert source == "open" and event["generation"]
+                        generation = event["generation"]
+                    assert event["generation"] == generation, event
+                    if is_parked:
+                        assert source in ("resume", "closed"), event
+                    if source in ("parked", "closed"):
+                        assert event["event"] == "dot.inactive"
+                        assert "room_id" not in event and "messages" not in event
+                    else:
+                        assert event["event"] == "dot.snapshot"
+                        assert event["dot_id"] == "dot" and event["room_id"] == room
+                    is_parked = source == "parked"
+                    return event
+
+                def until(source):
+                    for _ in range(24):
+                        event = receive()
+                        if event["origin"]["source"] == source:
+                            return event
+                    raise AssertionError(source)
+
+                first = until("open")
+                assert sequence == 1
                 assert [m["text"] for m in first["messages"]] == ["N1A-MOCK-ROOM"], (
                     first
                 )
@@ -368,15 +406,14 @@ screen_reader_detection_done = true
             )
             read(4)
             assert any(q.get("after") == ["m1"] for q in history), history
-            screen = " ".join(s.display)
-            assert screen.index("MISSED-2") < screen.index("DELIVERED-3")
+            check_transcript(3)
             if enabled:
-                while True:
-                    event = json.loads(stream.readline())
-                    assert event["generation"] == first["generation"]
-                    messages = event["messages"]
-                    if len(messages) >= 3:
-                        break
+                assert until("subscribed")["origin"]["gap"]
+                push = until("push")
+                assert push["origin"]["push_ids"] == ["m3"]
+                assert [m["id"] for m in push["messages"]] == ["m1", "m3"]
+                event = until("reconcile")
+                messages = event["messages"]
                 assert [m["id"] for m in messages] == ["m1", "m2", "m3"], event
                 assert [m["text"] for m in messages] == [
                     "N1A-MOCK-ROOM",
@@ -387,23 +424,22 @@ screen_reader_detection_done = true
             # The second handshake has no recovered offsets. Let the TUI reconcile.
             sockets[0].shutdown(socket.SHUT_RDWR)
             read(8)
-            assert len(sockets) == 2 and "RECONNECT-4" in " ".join(s.display)
+            assert len(sockets) == 2
+            check_transcript(4)
             if enabled:
-                with conn, stream:
-                    while True:
-                        event = json.loads(stream.readline())
-                        if len(event["messages"]) >= 4:
-                            break
-                    assert [m["id"] for m in event["messages"]] == [
-                        "m1",
-                        "m2",
-                        "m3",
-                        "m4",
-                    ]
-                    print(
-                        "dot.snapshot verified after missing update and reconnect",
-                        flush=True,
-                    )
+                until("disconnected")
+                assert until("subscribed")["origin"]["gap"]
+                event = until("reconcile")
+                assert [m["id"] for m in event["messages"]] == ["m1", "m2", "m3", "m4"]
+            p.send("\x1f")
+            read(1)
+            if enabled:
+                until("parked")
+            p.send("\x1f")
+            read(2)
+            check_transcript(4)
+            if enabled:
+                until("resume")
             dotchildren = procs(p.pid)
             p.send("/agents")
             read(0.65)
@@ -417,6 +453,14 @@ screen_reader_detection_done = true
             agentchildren = procs(p.pid)
             p.send("\x1b")
             read(0.2)
+            p.sendcontrol("c")
+            read(1)
+            if enabled:
+                with conn, stream:
+                    until("closed")
+                    print(
+                        "H2 verified push, reconcile, reconnect, park, resume and close"
+                    )
         except Exception:
             print("\n".join(l.strip() for l in s.display if l.strip())[-950:])
             print(calls)

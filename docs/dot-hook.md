@@ -1,41 +1,65 @@
-# Dot TUI Hook · H1
+# Dot TUI Hook · H2
 
 2026-12-21，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
 
 ## 挂点和边界
 
-[业务挂点](../codex-rs/tui/src/app/dots/mod.rs)在 `App::handle_dot` 的公共尾部。官方事件分支执行完成，现有读取、回复视图及链接解析已调度后，调用 [State::observe](../codex-rs/tui/src/app/dots/hook.rs)。异步操作完成会产生后续事件。提前返回的分支不经过该挂点。没有修改传输层、重连、历史合并、已读、发送、预览、终端绘制或 Cargo 配置。
+[App::handle_dot](../codex-rs/tui/src/app/dots/mod.rs) 消费事件前保留来源，处理完毕后调用 [State::observe](../codex-rs/tui/src/app/dots/hook.rs)。仅当 widget 匹配当前房间，且历史已进入 `Presented` 时发布完整快照。取官方 `Room::is_visible` 的结果。提前返回或处理失败不发布快照。没有第二条订阅、恢复、分页或发送路径。
 
-只在当前 widget 与前台房间 ID 相同且历史为 `Presented` 时观察，复用 `Room::is_visible`。不遍历停放的房间。终端仍可能按官方逻辑发送已读或输入心跳，Hook 不额外向服务发请求。当前无法由外部指挥客户端或获知可靠的视图关闭、发送结果及新消息来源。
+同文件的 `park_dot` 与 [account.rs](../codex-rs/tui/src/app/dots/account.rs) 的关闭、功能停用和登录状态重置通知 Hook，覆盖不经过上述事件尾部的切换。官方 TUI 决定已读、心跳、后台处理和预览。Hook 只输出，不接受指令。对照 `f3db171`，既有 Rust 文件只涉及这两处。通信层、同步决策、终端绘制、Cargo 和 App Server 未改。
 
 ## 启用
 
 先由本机接收方在用户私有目录创建绝对路径的 Unix stream 监听 socket。自编译 TUI 仅在第一次满足前台条件时读取 `CODEX_DOT_HOOK_SOCKET`，未设置或相对路径均关闭。连接尝试一次，接收端断开后放弃输出，TUI 继续运行。重开实验 TUI 才会重新连接。socket 文件由接收方清理。不要把变量设为全局环境。
 
-WorkSSD 上的 `runtime/bin/codex-dot-hook` 是直接编译的 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
+WorkSSD 上的 `runtime/bin/codex-dot-hook-h2` 是直接编译的实验 CLI。H1 的 `runtime/bin/codex-dot-hook` 保留供旧接收端回退。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
 
 ```sh
 root=/Volumes/WorkSSD/projects/codex/runtime
 CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
   CODEX_DOT_HOOK_SOCKET="$root/hook/events.sock" \
-  "$root/bin/codex-dot-hook" --no-daemon --enable tui_dots
+  "$root/bin/codex-dot-hook-h2" --no-daemon --enable tui_dots
 ```
 
 回退时退出实验 TUI，去掉变量，按原方式使用 `runtime/bin/codex-dot` 或系统 CLI。保留基线 `codex-dev`。旧 `dot-native` 已停止，历史实现可查 `acbdfd0`。
 
-## 输出
+## 输出 v2
 
-客户端单向写入 UTF-8 JSONL，每行一个当前视图。没有握手、RPC 输入、落盘队列或额外的网络监听。示例为合成数据。
+v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使用 H1 构建和 `0724bb9` 的对照脚本。未设置变量时两版均不连接接收端。
+
+客户端单向写入 UTF-8 JSONL，每行一个事件。没有握手、RPC 输入、落盘队列或额外的网络监听。示例为合成数据。
 
 ```json
-{"version":1,"event":"dot.snapshot","dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","activity":null,"typing":null,"viewer_read_at":null,"dot_read_at":null,"messages":[{"id":"m1","author":"dot","created_at":"2026-01-01T09:00:00Z","updated_at":null,"text":"hello","reply_to":null,"reply_root":null,"files":[]}]}
+{"version":2,"sequence":1,"event":"dot.snapshot","origin":{"source":"open"},"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","activity":null,"typing":null,"viewer_read_at":null,"dot_read_at":null,"messages":[{"id":"m1","author":"dot","created_at":"2026-01-01T09:00:00Z","updated_at":null,"text":"hello","reply_to":null,"reply_root":null,"files":[]}]}
 ```
 
 - `generation` 来自官方房间实例。首帧包含已载入历史，按房间和消息 ID 对照。每帧覆盖当前观察结果。不要按行追加到聊天历史，或用缺行判断删除。
 - `author` 为 `self` 或 `dot`。正文可为空，换行按 JSON 转义。回复关系只含消息 ID。文件仅提供可空的 `id`、`name` 和 `mime_type`，无下载链接或图像字节。此版本不投影任务卡片、反应或附件进度。
 - `typing` 为空或含 `text`、`emoji` 的对象。`activity` 为官方标签或空值。已读时间来自官方当前状态。没有额外推断。
 - 在 TUI 任务上选取消息的共享引用，跳过相同的内部视图。后台任务序列化和写 socket。Tokio watch 合并尚未发送的更新，慢读时中间状态可能缺失。内部消息变化也可能产生相同的 JSON。切换房间不会撤回已排队的旧帧。没有可靠交付保证。
-- 每帧可能含完整的已加载正文。仅交给当次交互的接收方。首版未验证长历史开销、多账号切换和绑定生命周期。
+- 每帧可能含完整的已加载正文。仅交给当次交互的接收方。长历史成本见下方 H2 记录。
+
+### 来源和生命周期
+
+`sequence` 从 1 开始，按连接内产生的帧递增。不是远端游标。接收端必须把连接身份、房间、代次和自身绑定一起核对。首帧、换代、序号跳跃、恢复前台均重新建立基线。跳号表示中间快照或生命周期通知已合并，不能据此判断具体丢失了什么。没有跳号也不能排除上游漏推。
+
+| 事件 | `origin.source` | 含义 |
+| --- | --- | --- |
+| `dot.snapshot` | `open` / `resume` | 官方完成首屏 / 重新展示缓存。两者均含旧历史 |
+| `dot.snapshot` | `history` / `reconcile` | 向前翻页 / HTTP 重新核对。补齐、编辑、删除都可能改变可见集合 |
+| `dot.snapshot` | `push` | `origin.push_ids` 只包含普通实时批次中提供完整正文、原房间缓存未见且处理后可见的 Dot 消息 ID。这里的正文指官方解析得到完整消息对象，可只含图片 |
+| `dot.snapshot` | `subscribed` / `disconnected` | 官方订阅结果带 `origin.gap`，同批补发不列为普通推送。远端掉线不代表用户关闭房间 |
+| `dot.snapshot` | `send` / `state` | 官方成功发送事件触发的视图变化 / 其他状态变化，包括本人回显。同一内容未变化可无帧，不能用作发送回执协议 |
+| `dot.inactive` | `parked` / `closed` | 当前代次停放或关闭。撤权使用官方关闭路径。没有正文、房间 ID 或消息列表 |
+| `dot.inactive` | `disabled` / `login_changed` | 功能停用 / 官方清除身份。清除身份后当前 Hook 停止，恢复输出需启动新进程 |
+
+```json
+{"version":2,"sequence":2,"generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","event":"dot.inactive","origin":{"source":"parked"}}
+```
+
+只观察最近展示的代次。旧房间后台更新不投递到新房间。已在写入的旧帧无法撤回。单帧 socket 写入超过 5 秒会结束旁路，接收方忽略最后的半行。EOF 只说明本地流结束。连接退出、异常中止均没有最终通知保证。
+
+`push_ids` 说明本帧的传输来源。未载入的旧消息仍可能被重放，传输来源也不能证明归属某次调用。不要把状态帧做差后直接导入 Pi。遇到不连续、归属不明或历史重放时只更新展示。H2 不维护长期去重库，不修改官方同步逻辑。
 
 ## macOS 离线复现
 
@@ -60,7 +84,7 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 )
 ```
 
-[三组对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版关闭、实验版开启。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。插件轮询和账号刷新按定时任务运行，不纳入次数比较。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
+[三组对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版关闭、实验版开启。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前尚未连接，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
 
 ## H1 离线验收记录
 
@@ -71,7 +95,7 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 
 ## H1 真实主房间验证 · 2026-12-21
 
-使用上面记录的 arm64 构建、WorkSSD 已登录的 `runtime/home`、`runtime/cache` 和 `--no-daemon`。本次复用此前原版验证的个人实验 Home，与系统 Codex 目录分开。两次启动依次执行。临时 PTY 驱动官方界面，接收端在私有临时目录监听，只在内存中比较快照。真实主房间保留 3 条本人提交和 4 条 Dot 回信。未改登录、系统 CLI 或 Orca 设置。
+使用上面记录的 arm64 构建、WorkSSD 已登录的 `runtime/home`、`runtime/cache` 和 `--no-daemon`。本次复用此前原版验证的个人实验 Home，与系统 Codex 目录分开。两次启动依次执行。未验证 H1 与原版基线各自独立的凭据、数据库、日志、缓存或并行刷新。临时 PTY 驱动官方界面，接收端在私有临时目录监听，只在内存中比较快照。真实主房间保留 3 条本人提交和 4 条 Dot 回信。未改登录、系统 CLI 或 Orca 设置。
 
 以按回车为零点，单位为秒。每种交互一个样本。本人回显取首次出现已确认本人消息的快照，读位置取 `dot_read_at` 首次变化。活动和输入列分别记录 `working` 和非空 `typing`。各时间均为本机接收时刻。
 
@@ -92,3 +116,19 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 ### 对下阶段的约束
 
 新增 ID 可能来自向前翻页，首个文本回复也可能早于图片。H2 需要从官方业务路径区分事件来源和视图生命周期。单靠 ID 差集、静默超时或 `idle` 无法确定消息归属和一轮结束。Hook 仍只输出元数据和文字，发送全部由 TUI 完成。没有验证外部控制、主动来信归属、真实断网恢复、并发多端或 Pi 接入。两次测试进程均已结束，临时脚本、socket 和测试图片已清理。
+
+## H2 本机验收 · 2026-12-21
+
+以 `0724bb9` 为基线。首次 H2 验收构建的 Mach-O UUID 为 `7FC7BAC6-D14D-3629-A7E9-1D1A868458C6`。开发版链接器仍提示异常展开表较大。H1 二进制保留。只用临时 Home、合成登录和本地模拟服务。H1 实机数据不计入 H2。
+
+- 完整 TUI 套件 7256 通过、10 跳过。Dot 专项 90/90，包含 84 项既有测试和 6 项 Hook 测试。Rust 格式、工作区清单、Ruff 及文档示例解析均通过。
+- [三组对照](../scripts/dot_hook_compare.py)得到 `MATCH`。原版、关闭、开启三组的主 Dot、目录各 1 次，房间信息 6 次、消息 8 次，含一次 `after=m1`。两次 WebSocket 建连包含一次故意断开后的重连，输入心跳 1 次、消息提交 0 次。相较 H1 新增停放与恢复操作。
+- 开启组首屏 `open` 序号为 1。普通推送仅标记 m3，随后 `reconcile` 补齐 m2。远端断开与重新订阅分别观测到 `disconnected` 和带缺口的 `subscribed`，再次核对补齐 m4。Ctrl+/ 停放、恢复使用相同代次，关闭时取到无正文的 `closed`。另一次临时对照在首帧后关闭接收端，TUI 仍完成补齐、断线重连、切换和目录操作，未重新连接接收端。
+- [Hook 专项](../codex-rs/tui/src/app/dots/hook_tests.rs)使用官方测试房间及处理函数，覆盖不可见和占位过滤、翻页、同 ID 重放、同文异 ID、本人回显、握手补发、编辑和删除。换房测试构造两个房间，旧房间迟到消息只更新原缓存，关闭旧房间不撤销当前视图。另行验证撤权、停用、登录失效、静默和断开接收端。换房与身份变更由本地夹具触发。
+- 慢读测试中，首帧序号 1，加载 2,000 条后为 2，再连续追加 32 次，最新观察值为 34，包含 2,032 条消息。读取滞后的观察者从 2 直接看到 34，跳过 31 个中间状态。另一个测试先填满本机 socket 缓冲区，用 Tokio 暂停时钟验证即使没有后续事件，写入也会超时。合并范围取决于读取时机，没有固定丢帧比例。
+- 本机首次 H2 验收构建一次采样，2,000 条短消息的快照含换行共 329,138 字节，前台构建视图约 0.82 毫秒，后台同等 JSON 投影与编码约 22.05 毫秒。可用 `just test -p codex-tui --locked --no-capture -E 'test(silent_reader_coalesces)'` 查看本次运行输出。测量不含网络与 socket 写入。性能随正文长度、已加载历史和机器负载变化。
+- H2 仅输出观察结果。没有连接真实房间、投递 Pi、验证多端并发或开启外部控制。
+
+### H2 复核后复测
+
+接收端退出后仅在旧帧仍存在时清空。补充开房时点、屏幕顺序和唯一性、逐帧代次、停放期间额外推送断言。临时注入错序、重复、跨代和停放期推送四个反例，均被拒绝。新构建 `runtime/bin/codex-dot-hook-h2` 的 UUID 为 `B7BAA5C2-EF18-338E-9FA7-EC2866C157BB`，与构建目标逐字节相同。Dot 专项 90/90、三组 PTY 对照 MATCH。完整套件和性能采样沿用前一次验收记录。

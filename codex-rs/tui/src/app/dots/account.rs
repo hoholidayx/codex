@@ -20,6 +20,8 @@ impl State {
         };
         self.memberships
             .retain(|_, key| key != &room.profile.messaging_room_id);
+        #[cfg(unix)]
+        self.hook.close(room.generation);
         room.retain_unconfirmed_sends();
         room.history.invalidate();
         room.generation = Uuid::new_v4();
@@ -123,6 +125,10 @@ impl App {
 
     pub(in crate::app) fn restart_dot_subscription(&mut self) {
         let enabled = self.config.features.enabled(Feature::TuiDots);
+        #[cfg(unix)]
+        if !enabled {
+            self.threads.dots.hook.disabled();
+        }
         for room in self.threads.dots.rooms_mut() {
             // A closed room has no viewer. A paused room still has one and
             // should resume when the user returns to an opted-in workspace.
@@ -198,7 +204,11 @@ impl App {
                 /*hint*/ None,
             );
         }
-        self.threads.dots = State::default();
+        self.threads.dots = State {
+            #[cfg(unix)]
+            hook: self.threads.dots.hook.logged_out(),
+            ..State::default()
+        };
         self.sync_side_thread_ui();
         self.repaint_agents_overview();
         // Installation may already have a replacement catalog. Recheck after this event.

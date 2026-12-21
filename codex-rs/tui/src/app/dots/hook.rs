@@ -2,6 +2,8 @@
 //! Only the latest view matters. Never wait for a reader on the UI task.
 use super::HistoryState;
 use super::State;
+use crate::dot::Event;
+use crate::dot::live::Update;
 use crate::dot::transport::Attachment;
 use crate::dot::transport::Message;
 use serde_json::Value;
@@ -14,14 +16,52 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-type Latest = Option<Arc<View>>;
+type Latest = Option<Arc<Frame>>;
+
+struct Frame {
+    sequence: u64,
+    generation: Uuid,
+    source: Source,
+    view: Option<View>,
+}
+
+#[derive(serde::Serialize, PartialEq)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub(super) enum Source {
+    Open,
+    Resume,
+    History,
+    Reconcile,
+    Send,
+    State,
+    Subscribed { gap: bool },
+    Disconnected,
+    Push { push_ids: Vec<String> },
+    Parked,
+    Closed,
+    Disabled,
+    LoginChanged,
+}
+
+impl Frame {
+    fn event(&self) -> Value {
+        let mut event = self
+            .view
+            .as_ref()
+            .map_or_else(|| json!({"event":"dot.inactive"}), View::event);
+        event["version"] = json!(2);
+        event["sequence"] = json!(self.sequence);
+        event["generation"] = json!(self.generation);
+        event["origin"] = json!(self.source);
+        event
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Hook(OnceCell<Option<watch::Sender<Latest>>>);
 
 #[derive(PartialEq)]
 struct View {
-    generation: Uuid,
     dot_id: String,
     room_id: String,
     viewer: String,
@@ -32,22 +72,132 @@ struct View {
     dot_read: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl Hook {
+    fn sender(&self) -> Option<&watch::Sender<Latest>> {
+        let tx = self.0.get()?.as_ref()?;
+        if tx.is_closed() {
+            if tx.borrow().is_some() {
+                tx.send_replace(None);
+            }
+            return None;
+        }
+        Some(tx)
+    }
+
+    // Only retire the generation last exposed on this stream. A parked room
+    // can lose membership while another room is already in the foreground.
+    fn inactive(&self, generation: Option<Uuid>, source: Source) {
+        let Some(tx) = self.sender() else { return };
+        let Some(last) = tx.borrow().clone() else {
+            return;
+        };
+        if generation.is_some_and(|g| g != last.generation)
+            || last.source == source
+            || (source == Source::Parked && last.view.is_none())
+        {
+            return;
+        }
+        tx.send_replace(Some(Arc::new(Frame {
+            sequence: last.sequence + 1,
+            generation: last.generation,
+            source,
+            view: None,
+        })));
+    }
+
+    pub(super) fn park(&self, generation: Uuid) {
+        self.inactive(Some(generation), Source::Parked);
+    }
+
+    pub(super) fn close(&self, generation: Uuid) {
+        self.inactive(Some(generation), Source::Closed);
+    }
+
+    pub(super) fn disabled(&self) {
+        self.inactive(None, Source::Disabled);
+    }
+
+    pub(super) fn logged_out(&self) -> Self {
+        self.inactive(None, Source::LoginChanged);
+        // Never attach the next account to the previous listener.
+        Self(OnceCell::from(None))
+    }
+}
+
 impl State {
-    pub(super) fn observe(&self, active: Option<&str>) {
+    // Capture just the inputs that handle_dot consumes. The final snapshot
+    // always comes from the room after the official handler has run.
+    pub(super) fn source(&self, event: &Event) -> Source {
+        let Some(room) = &self.room else {
+            return Source::State;
+        };
+        if self.hook.0.get().is_some_and(Option::is_none) {
+            return Source::State;
+        }
+        match event {
+            Event::PresentHistory(id, snapshot) if *id == room.generation => {
+                if snapshot.is_some() {
+                    Source::Open
+                } else {
+                    Source::Resume
+                }
+            }
+            Event::Older(id, Ok(_)) if *id == room.generation => Source::History,
+            Event::PageUpdated(id, Ok(_)) | Event::Refreshed(id, Ok(_))
+                if *id == room.generation =>
+            {
+                Source::Reconcile
+            }
+            Event::Sent {
+                generation,
+                result: Ok(_),
+                ..
+            } if *generation == room.sends.generation => Source::Send,
+            Event::Live(id, batch) if *id == room.generation && self.hook.sender().is_some() => {
+                let mut push_ids = Vec::new();
+                for update in &batch.updates {
+                    match update {
+                        // Official catchups share a batch with Subscribed.
+                        Update::Subscribed { gap } => return Source::Subscribed { gap: *gap },
+                        Update::Disconnected => return Source::Disconnected,
+                        Update::Added(Some(add))
+                            if add.body.is_some()
+                                && !room.messages.iter().any(|m| m.id == add.id)
+                                && !push_ids.contains(&add.id) =>
+                        {
+                            push_ids.push(add.id.clone())
+                        }
+                        _ => {}
+                    }
+                }
+                if push_ids.is_empty() {
+                    Source::State
+                } else {
+                    Source::Push { push_ids }
+                }
+            }
+            _ => Source::State,
+        }
+    }
+
+    pub(super) fn observe(&self, active: Option<&str>, mut source: Source) {
         let Some(room) = &self.room else { return };
         if room.history != HistoryState::Presented
             || active != Some(room.profile.messaging_room_id.as_str())
         {
             return;
         }
-        let Some(tx) = self.hook.0.get_or_init(start) else {
-            return;
-        };
-        if tx.is_closed() {
+        self.hook.0.get_or_init(start);
+        let Some(tx) = self.hook.sender() else { return };
+        let last = tx.borrow().clone();
+        let prior = last
+            .as_ref()
+            .filter(|f| f.generation == room.generation)
+            .and_then(|f| f.view.as_ref());
+        if prior.is_none() && !matches!(source, Source::Open | Source::Resume) {
             return;
         }
         let view = View {
-            generation: room.generation,
             dot_id: room.profile.id.clone(),
             room_id: room.profile.messaging_room_id.clone(),
             viewer: room.viewer.clone(),
@@ -62,13 +212,32 @@ impl State {
             viewer_read: room.sync.viewer_read,
             dot_read: room.sync.read.as_ref().map(|r| r.last_read_at),
         };
-        tx.send_if_modified(|last| {
-            if last.as_deref() == Some(&view) {
-                return false;
+        if prior == Some(&view)
+            && !matches!(
+                source,
+                Source::Subscribed { .. } | Source::Disconnected | Source::Open | Source::Resume
+            )
+        {
+            return;
+        }
+        if let Source::Push { push_ids } = &mut source {
+            // A push is a transport observation, never proof of a reply to
+            // this client. Exclude self echoes and anything the TUI hid.
+            push_ids.retain(|id| {
+                view.messages
+                    .iter()
+                    .any(|m| m.id == *id && m.account_user_id.as_deref() == Some(&room.member))
+            });
+            if push_ids.is_empty() {
+                source = Source::State;
             }
-            *last = Some(Arc::new(view));
-            true
-        });
+        }
+        tx.send_replace(Some(Arc::new(Frame {
+            sequence: last.as_ref().map_or(1, |f| f.sequence + 1),
+            generation: room.generation,
+            source,
+            view: Some(view),
+        })));
     }
 }
 
@@ -95,7 +264,11 @@ async fn publish(mut stream: UnixStream, mut rx: watch::Receiver<Latest>) -> std
             serde_json::to_vec(&view.event())?
         };
         line.push(b'\n');
-        stream.write_all(&line).await?;
+        // Bound the lifetime of a partially written snapshot after park or
+        // logout. A timeout ends this stream; a partial line is never resumed.
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(&line))
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)??;
     }
     Ok(())
 }
@@ -123,11 +296,9 @@ impl View {
             })
         }).collect();
         json!({
-            "version": 1,
             "event": "dot.snapshot",
             "dot_id": self.dot_id,
             "room_id": self.room_id,
-            "generation": self.generation,
             "activity": self.activity,
             "typing": self.typing.as_ref().map(|l| json!({"text": l.text, "emoji": l.emoji})),
             "viewer_read_at": self.viewer_read,
@@ -138,74 +309,5 @@ impl View {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::dots::OpenOrigin;
-    use crate::app::dots::tests::connect_fixture_dot;
-    use crate::app::dots::tests::install_fixture_dot;
-    use crate::app::test_support::make_test_app;
-    use pretty_assertions::assert_eq;
-    use tokio::io::AsyncReadExt;
-
-    #[tokio::test]
-    async fn only_presented_foreground_participant_messages_are_exported() -> color_eyre::Result<()>
-    {
-        let mut app = make_test_app().await;
-        let (_server, client) = connect_fixture_dot(&mut app).await?;
-        let mut tui = crate::tui::test_support::make_test_tui()?;
-        install_fixture_dot(&mut app, &mut tui, client);
-        let dots = &mut app.threads.dots;
-        let (tx, mut rx) = watch::channel(None);
-        assert!(dots.hook.0.set(Some(tx)).is_ok());
-        dots.observe(None);
-        dots.observe(Some("other"));
-        dots.room.as_mut().unwrap().history =
-            HistoryState::AwaitingPresentation(OpenOrigin::Conversation);
-        dots.observe(Some("room"));
-        assert!(!rx.has_changed()?);
-        let room = dots.room.as_mut().unwrap();
-        room.history = HistoryState::Presented;
-        for (id, sender) in [
-            ("1", "viewer"),
-            ("local:2", "viewer"),
-            ("3", "other"),
-            ("4", "dot-member"),
-        ] {
-            room.messages.push(Arc::new(serde_json::from_value(json!({
-                "id": id, "account_user_id": sender, "role":"user",
-                "created_at": "2026-12-01T00:00:00Z",
-                "content":{"text":"line 1\n行 2", "attachments":[
-                    {"type":"file","file_id":"file-1","file":{"name":"a.png","mime_type":"image/png","url":"private"}}
-                ]}
-            }))?));
-        }
-        dots.observe(Some("room"));
-        let event = rx.borrow_and_update().as_ref().unwrap().event();
-        assert_eq!(event["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(event["messages"][0]["author"], "self");
-        assert_eq!(event["messages"][1]["author"], "dot");
-        assert_eq!(
-            event["messages"][1]["files"],
-            json!([{"id":"file-1","name":"a.png","mime_type":"image/png"}])
-        );
-        dots.observe(Some("room"));
-        assert!(!rx.has_changed()?);
-
-        // A stalled reader must see the latest view, including removals.
-        let (writer, mut reader) = UnixStream::pair()?;
-        for _ in 0..2 {
-            dots.room.as_mut().unwrap().messages.pop();
-            dots.observe(Some("room"));
-        }
-        dots.hook.0.take();
-        publish(writer, rx).await?;
-        let mut line = String::new();
-        reader.read_to_string(&mut line).await?;
-        assert_eq!(line.lines().count(), 1);
-        assert!(line.ends_with('\n'));
-        let latest: Value = serde_json::from_str(&line)?;
-        assert_eq!(latest["messages"].as_array().unwrap().len(), 1);
-        assert_eq!(latest["messages"][0]["text"], "line 1\n行 2");
-        Ok(())
-    }
-}
+#[path = "hook_tests.rs"]
+mod tests;
