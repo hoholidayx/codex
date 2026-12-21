@@ -46,6 +46,16 @@ use uuid::Uuid;
 pub(crate) struct LoginChanged;
 
 #[derive(Debug, thiserror::Error)]
+pub(crate) enum LoginError {
+    #[error("Sign in with ChatGPT to open your Dot")]
+    SignedOut,
+    #[error("Dot conversation requires a local ChatGPT login")]
+    Unsupported,
+    #[error("Dot conversation requires a matching local ChatGPT login")]
+    Mismatch,
+}
+
+#[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct RoomUnavailable(&'static str);
 
@@ -334,9 +344,9 @@ impl Client {
             .auth_config()
             .load_auth(/*enable_codex_api_key_env*/ false)
             .await?
-            .context("Sign in with ChatGPT to open your Dot")?;
+            .ok_or(LoginError::SignedOut)?;
         if !matches!(auth, CodexAuth::Chatgpt(_)) || auth.is_fedramp_account() {
-            bail!("Dot conversation requires a local ChatGPT login");
+            bail!(LoginError::Unsupported);
         }
         let client = Self {
             connector:codex_websocket_client::WebSocketConnector::new(&config.http_client_factory())?,
@@ -382,7 +392,7 @@ impl Client {
     async fn verify_server_membership(&self, status: &GetAuthStatusResponse) -> Result<()> {
         let local = self.auth.get_token_data()?;
         if !matches_local_login(&local, status) {
-            bail!("Dot conversation requires a matching local ChatGPT login");
+            bail!(LoginError::Mismatch);
         }
         let token = status.auth_token.as_deref().ok_or(LoginChanged)?;
         if token != local.access_token {

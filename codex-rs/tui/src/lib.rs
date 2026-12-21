@@ -155,6 +155,7 @@ mod cwd_prompt;
 mod debug_config;
 mod diff_render;
 mod dot;
+pub mod dot_native;
 mod dynamic_tools;
 mod dynamic_tools_mcp;
 mod empty_state_animation;
