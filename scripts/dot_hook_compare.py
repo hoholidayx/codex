@@ -166,7 +166,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
                     part.get_payload(decode=True),
                 )
             )
-            data = {"id": f"upload-{len(uploads)}"}
+            if part.get_filename() != "reject.png":
+                data = {"id": f"upload-{len(uploads)}"}
         elif path.startswith(prefix + "/files/"):
             key = path.split("/")[-1]
             data = {
@@ -505,13 +506,7 @@ screen_reader_detection_done = true
                 assert set(identity) == {"dot_id", "room_id", "generation"}
                 assert identity["dot_id"] == "dot" and identity["room_id"] == room
                 assert identity["generation"]
-                # Only the request has a 4096-byte ceiling.
-                probe = {"id": "", "method": "room.current"}
-                probe["id"] = "x" * (4095 - len(json.dumps(probe)))
-                channel.sendall(json.dumps(probe).encode() + b"\n")
-                response = replies.readline()
-                assert len(response) > 4096
-                assert json.loads(response) == {"id": probe["id"], **selected}
+                assert query(call_id="x" * 8192) == selected
                 for method in ["send", "dot.open", "room.switch"]:
                     assert query(method, text="forbidden") == {
                         "error": "unknown_method"
@@ -578,46 +573,64 @@ screen_reader_detection_done = true
                 from PIL import Image
 
                 with conn, stream:
+                    red, blue = work / "red 1.png", work / "blue 2.jpeg"
+                    for path, color in [(red, "red"), (blue, "blue")]:
+                        Image.new("RGB", (480, 240), colors[color]).save(path)
                     assert query(
-                        "message.send", **target, text="never send", images=["a", "b"]
+                        "message.send",
+                        **target,
+                        text="never send",
+                        images=[str(red), ""],
                     ) == {"error": "invalid_params"}
-                    for n, (key, ext, caption) in enumerate(
+                    for n, (paths, caption) in enumerate(
                         [
-                            ("red", "png", None),
-                            ("blue", "jpeg", "  [Image #1]\n原文  "),
+                            ([red], None),
+                            ([blue], "  [Image #1]\n原文  "),
+                            ([blue, red], "蓝、红" * 500),
                         ],
                         1,
                     ):
-                        path = work / f"dot {n}.{ext}"
-                        Image.new("RGB", (480, 240), colors[key]).save(path)
+                        start = len(uploads)
                         params = {} if caption is None else {"text": caption}
                         result = query(
-                            "message.send", **target, images=[str(path)], **params
+                            "message.send",
+                            **target,
+                            images=list(map(str, paths)),
+                            **params,
                         )
                         request_id = result["result"]["request_id"]
                         for _ in range(80):
                             if len(posted) >= n:
                                 break
                             read(0.1)
-                        assert len(uploads) == len(posted) == n
-                        name, mime, payload = uploads[-1]
-                        assert (name, mime) == (path.name, "image/" + ext)
-                        with Image.open(io.BytesIO(payload)) as im:
-                            assert im.size == (480, 240)
-                            assert (
-                                max(
-                                    abs(a - b)
-                                    for a, b in zip(im.getpixel((40, 40)), colors[key])
-                                )
-                                <= 2
+                        assert len(posted) == n
+                        ids = []
+                        for path, (name, mime, payload) in zip(
+                            paths, uploads[start:], strict=True
+                        ):
+                            assert (name, mime) == (
+                                path.name,
+                                "image/" + path.suffix[1:],
                             )
-                        file_id = f"upload-{n}"
+                            color = colors["red" if path == red else "blue"]
+                            with Image.open(io.BytesIO(payload)) as im:
+                                assert im.size == (480, 240)
+                                assert (
+                                    max(
+                                        abs(a - b)
+                                        for a, b in zip(im.getpixel((40, 40)), color)
+                                    )
+                                    <= 2
+                                )
+                            ids.append(f"upload-{start + len(ids) + 1}")
                         assert posted[-1] == {
                             "request_id": request_id,
                             "idempotency_token": request_id,
                             "content": {
                                 "text": caption or "",
-                                "attachments": [{"type": "file", "file_id": file_id}],
+                                "attachments": [
+                                    {"type": "file", "file_id": fid} for fid in ids
+                                ],
                             },
                         }
                         for _ in range(20):
@@ -629,7 +642,21 @@ screen_reader_detection_done = true
                         assert (
                             msg["author"] == "self" and msg["request_id"] == request_id
                         )
-                        assert [f["id"] for f in msg["files"]] == [file_id]
+                        assert [f["id"] for f in msg["files"]] == ids
+                    reject = work / "reject.png"
+                    reject.write_bytes(red.read_bytes())
+                    result = query(
+                        "message.send",
+                        **target,
+                        images=[str(blue), str(reject)],
+                        text="keep both",
+                    )
+                    assert result["result"]["request_id"]
+                    wait_for_screen("Could not upload image 2")
+                    assert [item[0] for item in uploads[-2:]] == [
+                        blue.name,
+                        reject.name,
+                    ]
                     assert query() == selected
                 return
             if images:
@@ -934,9 +961,8 @@ screen_reader_detection_done = true
             if sys.exc_info()[0] is None:
                 assert not select.select([listener, controller], [], [], 0)[0]
                 if images or upload:
-                    expected = 2 if upload else 0
-                    assert calls["POST", prefix + "/files"] == expected
-                    assert calls["POST", prefix + "/messages"] == expected
+                    assert calls["POST", prefix + "/files"] == (6 if upload else 0)
+                    assert calls["POST", prefix + "/messages"] == (3 if upload else 0)
         # Plugin polling and account refresh counts vary with wall-clock timing.
         dot_calls = {
             k: v
@@ -981,7 +1007,7 @@ if __name__ == "__main__":
                     upload=True,
                 )
                 print(
-                    "UPLOAD PASS: PNG only, JPEG and caption, one upload and one message per call, matching echoes"
+                    "UPLOAD PASS: single images, ordered pair, matching echoes, no partial send on second upload failure"
                 )
                 sys.exit(0)
             if sys.argv[3:]:

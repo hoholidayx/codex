@@ -7,6 +7,7 @@ use crate::app_server_session::AppServerSession;
 use crate::dot::Event;
 use crate::dot::HookSend;
 use crate::dot::transport::Client;
+use crate::dot::transport::MAX_IMAGES;
 use crate::dot::transport::ReplyTo;
 use crate::tui::Tui;
 use serde_json::Value;
@@ -17,15 +18,12 @@ use std::path::PathBuf;
 use std::sync::Once;
 use tempfile::TempPath;
 use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
-
-const MAX_LINE: u64 = 4096;
 
 #[derive(serde::Serialize)]
 struct Current {
@@ -115,18 +113,16 @@ async fn serve(
 ) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    let mut line = Vec::new();
     let mut ready = false;
     let dir = std::env::var_os("CODEX_DOT_IMAGE_DIR").and_then(|d| std::path::absolute(d).ok());
     let mut files = Vec::new();
     loop {
-        line.clear();
-        let mut input = (&mut reader).take(MAX_LINE);
+        let mut line = Vec::new();
         loop {
             tokio::select! {
                 biased;
                 Ok(()) = room.changed() => files.clear(),
-                n = input.read_until(b'\n', &mut line) => { n?; break; }
+                n = reader.read_until(b'\n', &mut line) => { n?; break; }
             }
         }
         if !line.ends_with(b"\n") {
@@ -241,10 +237,13 @@ async fn dispatch(
     let (key, generation) = target(req)?;
     let images = match req.get("images") {
         None => Vec::new(),
-        Some(Value::Array(paths)) => match paths.as_slice() {
-            [Value::String(path)] if !path.is_empty() => vec![PathBuf::from(path)],
-            _ => return Err("invalid_params"),
-        },
+        Some(Value::Array(paths)) if (1..=MAX_IMAGES).contains(&paths.len()) => paths
+            .iter()
+            .map(|path| match path {
+                Value::String(path) if !path.is_empty() => Ok(PathBuf::from(path)),
+                _ => Err("invalid_params"),
+            })
+            .collect::<Result<_, _>>()?,
         _ => return Err("invalid_params"),
     };
     let text = match req.get("text") {
@@ -357,6 +356,7 @@ impl HookSend {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
@@ -400,10 +400,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_frame_closes_only_control_stream() -> io::Result<()> {
+    async fn long_control_line_preserves_the_following_request() -> io::Result<()> {
         let (_control, mut peer) = Control::pair(false)?;
-        peer.write_all(&[b'x'; MAX_LINE as usize]).await?;
-        assert_eq!(peer.read(&mut [0; 1]).await?, 0);
+        let id = "图".repeat(4096);
+        let init = json!({"id":id,"method":"initialize","version":2});
+        peer.write_all(format!("{init}\n").as_bytes()).await?;
+        peer.write_all(b"{\"id\":\"next\",\"method\":\"room.current\"}\n")
+            .await?;
+        peer.shutdown().await?;
+        let mut lines = BufReader::new(peer).lines();
+        let first: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+        let second: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+        assert_eq!(first["id"], id);
+        assert_eq!(second, json!({"id":"next","result":{"room":null}}));
         Ok(())
     }
 

@@ -422,9 +422,12 @@ async fn rejects_malformed_quotes_and_attachments_before_dispatch() -> color_eyr
         ("reply_to", json!({"message_id":"m"})),
         ("attachments", json!(["file"])),
         ("images", json!([])),
-        ("images", json!(["a", "b"])),
-        ("images", json!([""])),
-        ("images", json!([1])),
+        (
+            "images",
+            json!(vec!["a"; crate::dot::transport::MAX_IMAGES + 1]),
+        ),
+        ("images", json!(["a", ""])),
+        ("images", json!(["a", 1])),
         ("images", json!("picture")),
         ("files", json!(["file"])),
     ] {
