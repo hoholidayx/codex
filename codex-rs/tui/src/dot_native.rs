@@ -1,5 +1,6 @@
-//! Handle only directory discovery for the separate dot-native process.
+//! Headless entry points for the separate dot-native process.
 
+pub use crate::app::native_room::View;
 use crate::dot::transport::Client;
 use crate::dot::transport::LoginChanged;
 use crate::dot::transport::LoginError;
@@ -32,6 +33,17 @@ pub enum DirectoryError {
     IdentityMismatch,
     LoginExpired,
     CatalogFailed,
+    RoomUnavailable,
+    SubscriptionFailed,
+}
+
+impl DirectoryError {
+    pub(crate) fn room(err: anyhow::Error) -> Self {
+        match Self::from(err) {
+            Self::CatalogFailed => Self::RoomUnavailable,
+            other => other,
+        }
+    }
 }
 
 impl From<anyhow::Error> for DirectoryError {
@@ -100,6 +112,25 @@ impl Directory {
     pub async fn list(&self) -> Result<Vec<Dot>, DirectoryError> {
         let handle = AppServerRequestHandle::InProcess(self.server.request_handle());
         discover(&self.config, &handle).await
+    }
+
+    pub async fn open(&self, dot_id: Option<&str>) -> Result<View, DirectoryError> {
+        let handle = AppServerRequestHandle::InProcess(self.server.request_handle());
+        let client = Client::connect(&self.config, &handle)
+            .await
+            .map_err(DirectoryError::room)?;
+        let profile = match dot_id {
+            Some(id) => client
+                .resolve_named_dot(id)
+                .await
+                .map_err(DirectoryError::room)?,
+            None => client
+                .primary()
+                .await
+                .map_err(DirectoryError::room)?
+                .ok_or(DirectoryError::RoomUnavailable)?,
+        };
+        View::open(client, profile).await
     }
 
     pub async fn shutdown(self) -> std::io::Result<()> {

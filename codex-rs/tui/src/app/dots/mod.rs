@@ -12,6 +12,7 @@ pub(super) use directory::Discovery;
 mod history;
 mod images;
 mod links;
+pub(crate) mod native;
 mod reactions;
 mod replies;
 mod reply_history;
@@ -123,6 +124,33 @@ struct Room {
 }
 
 impl Room {
+    fn new(history: HistoryState, generation: Uuid, profile: Profile, client: Client) -> Self {
+        Self {
+            history,
+            previews: Default::default(),
+            reactions: HashMap::new(),
+            profile,
+            client,
+            input: None,
+            retry_draft: None,
+            reply_histories: Vec::new(),
+            reply_target: None,
+            reply_draft_source: None,
+            bookmark: None,
+            generation,
+            links: Default::default(),
+            messages: Vec::new(),
+            pending_sends: Vec::new(),
+            sends: sending::SendQueue::default(),
+            viewer: String::new(),
+            before: None,
+            paging: None,
+            member: String::new(),
+            sync: Default::default(),
+            retries: VecDeque::new(),
+        }
+    }
+
     fn append_new_messages(&mut self, messages: impl IntoIterator<Item = Message>) {
         self.store_messages(messages, history::Window::OlderRoom);
         self.messages.sort_by_key(|message| message.created_at);
@@ -530,30 +558,7 @@ impl App {
                                 room.profile = profile;
                                 room
                             }
-                            slot @ None => slot.insert(Room {
-                                history,
-                                previews: Default::default(),
-                                reactions: HashMap::new(),
-                                profile,
-                                client,
-                                input: None,
-                                retry_draft: None,
-                                reply_histories: Vec::new(),
-                                reply_target: None,
-                                reply_draft_source: None,
-                                bookmark: None,
-                                generation: id,
-                                links: Default::default(),
-                                messages: Vec::new(),
-                                pending_sends: Vec::new(),
-                                sends: sending::SendQueue::default(),
-                                viewer: String::new(),
-                                before: None,
-                                paging: None,
-                                member: String::new(),
-                                sync: Default::default(),
-                                retries: VecDeque::new(),
-                            }),
+                            slot @ None => slot.insert(Room::new(history, id, profile, client)),
                         };
                         let generation = room.generation;
                         // Queue initial history before forwarding live updates.

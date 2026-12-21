@@ -205,6 +205,7 @@ arboard = { workspace = true }
 
 [dev-dependencies]
 app_test_support = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
 codex-protocol-test-support = { workspace = true }
 core_test_support = { workspace = true }
 codex-utils-cargo-bin = { workspace = true }

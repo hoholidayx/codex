@@ -1,8 +1,56 @@
-# dot-native · 独立进程与目录验收
+# dot-native · 独立进程、目录与只读房间
 
 2026-12-21 · macOS 27.2 · Rust 1.99.1 · `codex-dot`，基线 `f3db171`
 
-`codex-tui` 包显式声明了独立目标 [dot-native](../codex-rs/tui/src/bin/dot-native.rs)。父进程通过 stdin 和 stdout 交换单行 JSON-RPC 2.0 对象，关闭 stdin 结束进程。默认仅提供 N1a 离线握手。`--directory` 启用 N1b 目录能力。两种模式均无需终端或常驻服务。
+`codex-tui` 包显式声明了独立目标 [dot-native](../codex-rs/tui/src/bin/dot-native.rs)。父进程通过 stdin 和 stdout 交换单行 JSON-RPC 2.0 对象，关闭 stdin 结束进程。默认仅提供 N1a 离线握手。`--directory` 启用 N1b 目录能力，`--read-only` 增加 N2a 只读房间。三种模式均无需终端或常驻服务。
+
+## N2a 只读房间
+
+显式设置独立的绝对路径 `CODEX_HOME`，启动 `dot-native --read-only`。沿用 v1 握手，返回 `mode: "read_only"`。握手与列目录均不打开房间。以下为协议示意，离线验收使用下文的自动化回放。第 2 行返回的 `view_id` 需填入后续请求。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1}}
+{"jsonrpc":"2.0","id":2,"method":"dot/open","params":{"primary":true}}
+{"jsonrpc":"2.0","id":3,"method":"dot/snapshot","params":{"view_id":"<view_id>"}}
+{"jsonrpc":"2.0","id":4,"method":"dot/history","params":{"view_id":"<view_id>"}}
+{"jsonrpc":"2.0","id":5,"method":"dot/close","params":{"view_id":"<view_id>"}}
+```
+
+| 操作 | 消费规则 |
+| --- | --- |
+| `dot/open` | 选择 `{"primary":true}` 或 `{"dot_id":"dot"}`。先确认消息订阅，再由官方 `Client::snapshot` 校验成员并读取首屏。订阅期间缓冲的消息在首屏响应之后处理。初始 `revision` 为 1 |
+| `dot/snapshot` | 请求返回当前已合并的本地视图，`source=current`。遇到不完整推送、变更或房间刷新提示时，重新取最新页并合并，通过同名通知返回 `source=recovery`。待确认期间，最新页合并后消息未变则不发通知、不推进版本。不自动向前翻页 |
+| `dot/history` | 只在有旧页时读取一页，返回合并后的完整视图，`source=history`。无旧页时不请求网络、不增加版本。以 `has_more` 判断是否还可翻页 |
+| `dot/message` | 完整实时新增通过 `source=live`、`op=upsert` 通知。按消息 ID 合并，不按正文去重。用 `sender=self` 和 `sender=dot` 区分已确认的双方消息。文件仅投影元数据 |
+| `dot/close` | 释放订阅后返回 `closed=true`。订阅断开或实时校验失败时，服务端也会发送带 `error` 的关闭通知。下一次显式打开产生新视图 |
+
+快照含 `view_id`、`room_id`、`dot_id`、`revision`、`source`、`has_more` 和按时间排列的 `messages`。首屏为 `source=initial`。快照替换当前视图，只有实时通知作为增量。N2a 只处理一个活动视图。无效选择返回 `-32602`，房间不可用为 `-32020`，过期视图为 `-32021`，已打开时再次打开为 `-32022`，订阅不可用为 `-32023`。断线自动恢复、针对历史的编辑删除同步与可见性上报留到 N2b。
+
+[只读视图](../codex-rs/tui/src/app/dots/native.rs)和 TUI 共享 `Room` 的构造、版本合并、历史回填和成员过滤。[共享同步逻辑](../codex-rs/tui/src/app/dots/sync.rs)判断完整新增、重放与需要回读的消息。对带可解析 ID 和时间的新消息提示，`RoomSync.announced` 保留首次收到的时间。若首轮回读落后，Native 每隔 5 秒再核对最新页，直至消息合入、视图释放或达到官方 180 秒期限。回读得到的消息随恢复快照交付，不另发实时提醒。缺少可识别消息信息的刷新仅触发一次核对。超期、已移出最新页的缺口留给后续恢复机制处理。
+
+[消息订阅](../codex-rs/tui/src/dot/live.rs)沿用官方 WebSocket 连接握手（含 `foreground`），仅订阅消息主题，不申请房间活动租约。只读订阅断开即结束后台读取，即使已有翻页请求尚未返回也不会再次建连。主循环完成当前请求后发送关闭通知。官方 TUI 保留活动租约和断线重连。打开共享 Dot 时官方客户端会 POST 到 `/messaging/dots/{id}/dm` 获取或建立本人私聊。只读范围不包含发送消息、已读上报或下载附件。
+
+### N2a 单段回放
+
+在下文的隔离环境进入 `codex-rs` 后执行。测试启动真实 stdio 进程，用同一回环端口提供 HTTP 与 WebSocket 升级，满足官方客户端对本机明文 WebSocket 地址的校验。只使用临时 Home 中的合成账号。
+
+```sh
+just test -p codex-tui --locked -E 'test(dot_native_room::)'
+just test -p codex-tui --locked -E 'test(dot_native_room::) | test(dot_native::) | test(app::dots::) | test(dot::)'
+```
+
+[回放入口](../codex-rs/tui/tests/suite/dot_native_room.rs)和[合成房间](../codex-rs/tui/tests/fixtures/dot-native/n2a.json)分别覆盖主 Dot 与指定共享 Dot。HTTP 首屏在 WebSocket 发出 m2、m3 后才返回。预期首屏只有 m1、m2，实时通知只有 m3，重放 m3 不增加版本。主动翻页后得到 m0 至 m3，重复请求不再读旧页。关闭后旧视图请求失败，迟到的 m4 不再输出。
+
+主 Dot 和共享 Dot 的正常回放各只读 1 次首屏和 1 次旧页，合并后保留正文相同的 m2、m3。第三方消息和本地待发回显均不可见。打开指定共享 Dot 有 1 次私聊解析 POST，主 Dot 为 0 次。发信、已读上报、房间活动租约和附件下载均为 0 次。本次重新链接的 CLI（`DCE27B77-6C0D-3E17-8DB6-A86CDE8147ED`）与原版同时段对照时，Dot 请求计数一致。首次与完整测试并行运行时，插件已安装列表和建议请求分别为 24 对 19、2 对 1，严格断言失败。测试结束后单独运行未修改的 PTY 脚本，两端均为 24 和 2，全部计数、输出及进程对照通过（`MATCH`）。
+
+新增的两条主 Dot 回放复现了修复前的遗漏和额外连接。修复前，延迟消息在 9 秒内未补齐，慢翻页期间第 5 秒出现第二次建连。修复后按以下条件验收。
+
+- `delayed_add_recovers_without_another_push` 去掉 m3 的 `updated_at`，让第一次回读仍缺 m3。无需第二次推送，首屏加两次核对共 3 次消息读取。客户端只收到一次恢复快照，版本为 2，包含 m1、m2、m3。接下来 6 秒无额外读取或通知。
+- `disconnect_during_history_does_not_reconnect` 在翻页中断开 WebSocket，延迟 HTTP 响应 6 秒。地址请求和连接均只有 1 次。旧页返回后收到 `-32023` 关闭通知，旧视图请求返回 `-32021`。
+
+另在仅允许回环连接的 macOS 沙箱中验证了刷新通知、关闭重开、拒绝过期关闭请求和登录失效。移除模拟登录文件后，新推送没有泄漏内容，收到 `-32012` 的关闭通知。该检查为一次性实测，未使用真实房间、Pi 或 Orca。
+
+本轮房间回放 4/4、含回放的 Dot 专项 96/96 通过。`just test -p codex-tui --locked` 完整运行 7262 项通过、10 项跳过。另在回环沙箱验证了待确认期间收到完整推送或主动关闭视图，均未发生下一次定时读取。构建时 macOS 链接器提示调试产物的 `__eh_frame` 超过 16 MiB，可能影响异常展开性能。独立开发版位于 `runtime/bin/dot-native`，Mach-O UUID 为 `1D79D8FD-2EAB-3D11-951A-DB39126923FF`。回退时关闭当前进程，指定下文的 N1b 程序并使用 `--directory`。
 
 ## N1b 只读目录
 
@@ -37,9 +85,10 @@
   set -e
   cd /Volumes/WorkSSD/projects/codex/codex
   source ../runtime/env.sh
-  scratch=$(mktemp -d "$CODEX_DOT_RUNTIME/tmp/dot-native.XXXXXXXX")
+  # 短路径给 macOS 上的 Unix 套接字文件名留出空间。
+  scratch=$(mktemp -d /Volumes/WorkSSD/projects/codex/.tXXXXXX)
   trap 'rm -rf -- "$scratch"' EXIT
-  export HOME="$scratch/user" CODEX_HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" TMPDIR="$scratch/t/"
+  export HOME="$scratch/user" CODEX_HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" TMPDIR="$scratch/"
   mkdir -p "$HOME" "$CODEX_HOME" "$XDG_CACHE_HOME" "$TMPDIR"
   python3 -IB .github/scripts/verify_cargo_workspace_manifests.py
   cd codex-rs
@@ -78,7 +127,7 @@ TERM=xterm-256color COLORTERM=truecolor just test -p codex-tui --locked
 - 官方入口对照使用下文的 PTY 脚本。与全量测试并行时，首次对照的插件推荐请求计数相差 1 次，Dot 请求和输出一致。单独重跑后所有路径和计数一致。CLI 的 Mach-O UUID 为 `15EDE26A-83C0-330B-AE87-D6EBD101FC9D`。
 - 未使用真实凭据或真实 Dot 房间。未验收账号续期、消息、附件、Pi 或 Orca。
 
-本机 `runtime/bin/dot-native` 为已验证的 N1b 开发版，Mach-O UUID 为 `4A5D6AB7-CE45-32C7-A31F-319C92C8500F`。关闭 stdin 并等待退出后，可直接使用 `runtime/bin/dot-native-n1a` 回到离线版。未替换 `runtime/bin/codex-dev` 或 `runtime/bin/codex-dot`。
+本机保留的 N1b 开发版为 `runtime/bin/dot-native-n1b`，Mach-O UUID 为 `4A5D6AB7-CE45-32C7-A31F-319C92C8500F`。关闭 stdin 并等待退出后，也可使用 `runtime/bin/dot-native-n1a` 回到离线版。未替换 `runtime/bin/codex-dev` 或 `runtime/bin/codex-dot`。
 
 ## N1a 实测结果 · 8276ca4
 

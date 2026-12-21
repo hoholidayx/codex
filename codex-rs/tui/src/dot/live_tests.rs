@@ -41,7 +41,7 @@ async fn dot_websocket_reconnect_resumes_the_saved_checkpoint() {
                 "room",
                 &mut offsets,
                 &tx,
-                futures::stream::pending()
+                Some(futures::stream::pending())
             ),
             server
         );
@@ -125,7 +125,7 @@ async fn dot_activity_keeps_the_latest_state_for_each_pending_subscription() {
         server.close(/*msg*/ None).await.unwrap();
     };
     tokio::join!(
-        listen_socket(client, "room", &mut offsets, &tx, lease_stream),
+        listen_socket(client, "room", &mut offsets, &tx, Some(lease_stream)),
         server
     );
 }

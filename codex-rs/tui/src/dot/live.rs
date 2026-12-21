@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
+pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const TOPIC: &str = "calpico-chatgpt-messaging";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,13 +130,38 @@ pub(crate) struct Subscription {
     _socket: AbortOnDropHandle<()>,
 }
 
+#[derive(Clone, Copy)]
+enum SubscriptionMode {
+    Interactive,
+    ReadOnly,
+}
+
 impl Subscription {
-    pub fn start(client: Client, room: String, mut offsets: Offsets) -> Self {
+    pub fn start(client: Client, room: String, offsets: Offsets) -> Self {
+        Self::subscribe(client, room, offsets, SubscriptionMode::Interactive)
+    }
+
+    /// Read-only consumers need message updates without the TUI's presence lease.
+    pub(crate) fn messages(client: Client, room: String) -> Self {
+        Self::subscribe(client, room, Offsets::default(), SubscriptionMode::ReadOnly)
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<Batch> {
+        self.receiver.recv().await
+    }
+
+    fn subscribe(
+        client: Client,
+        room: String,
+        mut offsets: Offsets,
+        mode: SubscriptionMode,
+    ) -> Self {
         let (tx, receiver) = mpsc::channel(/*buffer*/ 32);
         let reader = client.clone();
         let socket = tokio::spawn(async move {
+            let interactive = matches!(mode, SubscriptionMode::Interactive);
             loop {
-                let _ = listen(&reader, &room, &mut offsets, &tx).await;
+                let _ = listen(&reader, &room, &mut offsets, &tx, interactive).await;
                 if tx
                     .send(Batch {
                         updates: vec![Update::Disconnected],
@@ -143,10 +169,12 @@ impl Subscription {
                     })
                     .await
                     .is_err()
+                    || !interactive
                 {
+                    // Read-only subscriptions end even when the consumer is busy reading HTTP.
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(RETRY_INTERVAL).await;
             }
         });
         Self {
@@ -157,7 +185,7 @@ impl Subscription {
     }
 
     pub async fn forward(mut self, generation: Uuid, tx: AppEventSender) {
-        let mut retry = tokio::time::interval(Duration::from_secs(5));
+        let mut retry = tokio::time::interval(RETRY_INTERVAL);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -188,6 +216,7 @@ async fn listen(
     room: &str,
     offsets: &mut Offsets,
     tx: &mpsc::Sender<Batch>,
+    activity: bool,
 ) -> Option<()> {
     let url = client.socket_url().await.ok()?;
     if !client.accepts_socket(&url::Url::parse(&url).ok()?) {
@@ -223,7 +252,7 @@ async fn listen(
             }
         },
     );
-    listen_socket(socket, room, offsets, tx, leases).await
+    listen_socket(socket, room, offsets, tx, activity.then_some(leases)).await
 }
 
 async fn listen_socket<E>(
@@ -231,19 +260,23 @@ async fn listen_socket<E>(
     room: &str,
     offsets: &mut Offsets,
     tx: &mpsc::Sender<Batch>,
-    leases: impl Stream<Item = Option<String>>,
+    leases: Option<impl Stream<Item = Option<String>>>,
 ) -> Option<()> {
     let activity_topic = format!("calpico-room-live:{room}");
-    let mut commands = json!([
-        {"id": 1, "command": {"type": "connect", "presence": {"type": "presence", "state": "foreground"}}},
-        {"id": 2, "command": {"type": "subscribe", "topic_id": TOPIC}},
-        {"id": 3, "command": {"type": "subscribe", "topic_id": activity_topic}},
-    ]);
+    let mut commands = vec![
+        json!({"id": 1, "command": {"type": "connect", "presence": {"type": "presence", "state": "foreground"}}}),
+        json!({"id": 2, "command": {"type": "subscribe", "topic_id": TOPIC}}),
+    ];
+    if leases.is_some() {
+        commands
+            .push(json!({"id": 3, "command": {"type": "subscribe", "topic_id": activity_topic}}));
+    }
+    let leases = futures::stream::iter(leases).flatten();
     if let Some(offset) = &offsets.messaging {
         commands[1]["command"]["offset"] = json!(offset);
     }
     socket
-        .send(Message::text(commands.to_string()))
+        .send(Message::text(serde_json::to_string(&commands).ok()?))
         .await
         .ok()?;
     tokio::pin!(leases);
