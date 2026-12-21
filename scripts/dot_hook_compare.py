@@ -187,21 +187,30 @@ def procs(pid):
     return sorted(walk(pid))
 
 
-def run(exe, enabled=False):
+def run(exe, enabled=False, control=False):
     live.clear()
     connected.clear()
     history.clear()
     sockets.clear()
-    with tempfile.TemporaryDirectory() as td, socket.socket(socket.AF_UNIX) as listener:
+    with (
+        tempfile.TemporaryDirectory() as td,
+        socket.socket(socket.AF_UNIX) as listener,
+        socket.socket(socket.AF_UNIX) as controller,
+    ):
         path = str(Path(td).resolve() / "hook.sock")
         listener.bind(path)
         listener.listen(1)
         listener.settimeout(2)
+        control_path = str(Path(td).resolve() / "ctrl.sock")
+        controller.bind(control_path)
+        controller.listen(1)
+        controller.settimeout(3)
         sandbox = [
             "/usr/bin/sandbox-exec",
             "-p",
             profile
-            + f'(allow network-outbound (remote unix-socket (literal "{path}")))',
+            + f'(allow network-outbound (remote unix-socket (literal "{path}")))'
+            + f'(allow network-outbound (remote unix-socket (literal "{control_path}")))',
         ]
         work = Path(td) / "work"
         work.mkdir()
@@ -217,6 +226,8 @@ def run(exe, enabled=False):
             "XDG_CACHE_HOME": td,
         }
 
+        if control:
+            env["CODEX_DOT_CONTROL_SOCKET"] = control_path
         if enabled:
             env["CODEX_DOT_HOOK_SOCKET"] = path
 
@@ -305,7 +316,7 @@ screen_reader_detection_done = true
             finally:
                 if a.poll() is None:
                     a.kill()
-        assert not select.select([listener], [], [], 0)[0]
+        assert not select.select([listener, controller], [], [], 0)[0]
         p = pexpect.spawn(
             sandbox[0],
             sandbox[1:] + [exe, "--no-daemon", "--no-alt-screen"],
@@ -337,8 +348,31 @@ screen_reader_detection_done = true
             found = re.findall("|".join(map(re.escape, markers)), " ".join(s.display))
             assert found == markers[:count], found
 
+        channel = None
+        replies = None
+        serial = 0
+
+        def query(method="room.current", **kwargs):
+            nonlocal serial
+            serial += 1
+            request = dict(id=str(serial), method=method, **kwargs)
+            channel.sendall(json.dumps(request).encode() + b"\n")
+            response = json.loads(replies.readline())
+            assert response.pop("id") == request["id"]
+            return response
+
+        empty = {"result": {"room": None}}
         try:
             read(3)
+            if control:
+                channel, _ = controller.accept()
+                channel.settimeout(2)
+                replies = channel.makefile("rb")
+                assert query() == {"error": "not_initialized"}
+                assert query("initialize", version=1) == {
+                    "result": {"version": 1, "capabilities": ["room.current"]}
+                }
+                assert query() == empty
             p.sendcontrol("u")
             read(0.25)
             p.send("/dot")
@@ -349,6 +383,17 @@ screen_reader_detection_done = true
             read(3)
             check_transcript(1)
             assert connected.is_set()
+            if control:
+                selected = query()
+                identity = selected["result"]["room"]
+                assert set(identity) == {"dot_id", "room_id", "generation"}
+                assert identity["dot_id"] == "dot" and identity["room_id"] == room
+                assert identity["generation"]
+                for method in ["send", "dot.open", "room.switch"]:
+                    assert query(method, text="forbidden") == {
+                        "error": "unknown_method"
+                    }
+                assert query() == selected
             if enabled:
                 conn, _ = listener.accept()
                 conn.settimeout(2)
@@ -387,6 +432,8 @@ screen_reader_detection_done = true
 
                 first = until("open")
                 assert sequence == 1
+                if control:
+                    assert first["generation"] == identity["generation"]
                 assert [m["text"] for m in first["messages"]] == ["N1A-MOCK-ROOM"], (
                     first
                 )
@@ -433,11 +480,15 @@ screen_reader_detection_done = true
                 assert [m["id"] for m in event["messages"]] == ["m1", "m2", "m3", "m4"]
             p.send("\x1f")
             read(1)
+            if control:
+                assert query() == empty
             if enabled:
                 until("parked")
             p.send("\x1f")
             read(2)
             check_transcript(4)
+            if control:
+                assert query() == selected
             if enabled:
                 until("resume")
             dotchildren = procs(p.pid)
@@ -455,6 +506,11 @@ screen_reader_detection_done = true
             read(0.2)
             p.sendcontrol("c")
             read(1)
+            if control:
+                assert query() == empty
+                print(
+                    "H3a-1 verified handshake, room, park, resume and close", flush=True
+                )
             if enabled:
                 with conn, stream:
                     until("closed")
@@ -466,13 +522,17 @@ screen_reader_detection_done = true
             print(calls)
             raise
         finally:
+            if replies:
+                replies.close()
+            if channel:
+                channel.close()
             if p.isalive():
                 p.sendcontrol("c")
                 time.sleep(0.35)
                 p.sendcontrol("c")
                 time.sleep(0.5)
             p.close(force=True)
-        assert not select.select([listener], [], [], 0)[0]
+        assert not select.select([listener, controller], [], [], 0)[0]
         # Plugin polling and account refresh counts vary with wall-clock timing.
         dot_calls = {
             k: v
@@ -501,8 +561,12 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             baseline, candidate = (run(str(Path(e).resolve())) for e in sys.argv[1:])
-            observed = run(str(Path(sys.argv[2]).resolve()), enabled=True)
-            assert baseline == candidate == observed
+            assert baseline == candidate
+            for events, control in [(True, False), (False, True), (True, True)]:
+                observed = run(
+                    str(Path(sys.argv[2]).resolve()), enabled=events, control=control
+                )
+                assert observed == baseline, (events, control)
             print("MATCH")
         finally:
             server.shutdown()

@@ -1,4 +1,4 @@
-# Dot TUI Hook · H2
+# Dot TUI Hook · H3a-1
 
 2026-12-21，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
 
@@ -6,22 +6,46 @@
 
 [App::handle_dot](../codex-rs/tui/src/app/dots/mod.rs) 消费事件前保留来源，处理完毕后调用 [State::observe](../codex-rs/tui/src/app/dots/hook.rs)。仅当 widget 匹配当前房间，且历史已进入 `Presented` 时发布完整快照。取官方 `Room::is_visible` 的结果。提前返回或处理失败不发布快照。没有第二条订阅、恢复、分页或发送路径。
 
-同文件的 `park_dot` 与 [account.rs](../codex-rs/tui/src/app/dots/account.rs) 的关闭、功能停用和登录状态重置通知 Hook，覆盖不经过上述事件尾部的切换。官方 TUI 决定已读、心跳、后台处理和预览。Hook 只输出，不接受指令。对照 `f3db171`，既有 Rust 文件只涉及这两处。通信层、同步决策、终端绘制、Cargo 和 App Server 未改。
+同文件的 `park_dot` 与 [account.rs](../codex-rs/tui/src/app/dots/account.rs) 的关闭、功能停用和登录状态重置通知 Hook，覆盖不经过上述事件尾部的切换。官方 TUI 决定已读、心跳、后台处理和预览。H2 通道只输出。H3a-1 在既有 Hook 内增加[只读控制通道](../codex-rs/tui/src/app/dots/hook_control.rs)，复用前台展示及失活通知，未增加官方挂点。对照 `f3db171`，既有 Rust 文件只涉及这两处。通信层、同步决策、终端绘制、Cargo 和 App Server 未改。
 
 ## 启用
 
-先由本机接收方在用户私有目录创建绝对路径的 Unix stream 监听 socket。自编译 TUI 仅在第一次满足前台条件时读取 `CODEX_DOT_HOOK_SOCKET`，未设置或相对路径均关闭。连接尝试一次，接收端断开后放弃输出，TUI 继续运行。重开实验 TUI 才会重新连接。socket 文件由接收方清理。不要把变量设为全局环境。
+由本机接收方先在用户私有目录创建 Unix stream 监听 socket，按需给该次 TUI 进程设置绝对路径。未设置或相对路径会关闭对应通道。两项填相同路径时只使用事件通道。接收端负责清理 socket 文件。
 
-WorkSSD 上的 `runtime/bin/codex-dot-hook-h2` 是直接编译的实验 CLI。H1 的 `runtime/bin/codex-dot-hook` 保留供旧接收端回退。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
+| 变量 | 首次连接时机 | 用途 |
+| --- | --- | --- |
+| `CODEX_DOT_HOOK_SOCKET` | 首次展示前台房间 | H2 事件 v2，只写 |
+| `CODEX_DOT_CONTROL_SOCKET` | TUI 构造 Dot 状态时，允许在开房前握手 | H3a-1 控制 v1，双向只读查询 |
+
+每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3a1` 是直接编译的实验 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
 
 ```sh
 root=/Volumes/WorkSSD/projects/codex/runtime
 CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
   CODEX_DOT_HOOK_SOCKET="$root/hook/events.sock" \
-  "$root/bin/codex-dot-hook-h2" --no-daemon --enable tui_dots
+  CODEX_DOT_CONTROL_SOCKET="$root/hook/control.sock" \
+  "$root/bin/codex-dot-hook-h3a1" --no-daemon --enable tui_dots
 ```
 
-回退时退出实验 TUI，去掉变量，按原方式使用 `runtime/bin/codex-dot` 或系统 CLI。保留基线 `codex-dev`。旧 `dot-native` 已停止，历史实现可查 `acbdfd0`。
+仅回退控制能力时去掉控制变量再重启，或使用 `runtime/bin/codex-dot-hook-h2`。H1 接收端仍使用 `runtime/bin/codex-dot-hook`。完全回退时退出实验 TUI，去掉两个变量，按原方式使用 `runtime/bin/codex-dot` 或系统 CLI。保留基线 `codex-dev`。旧 `dot-native` 已停止，历史实现可查 `acbdfd0`。
+
+## 控制 v1
+
+请求与响应均为 UTF-8 JSONL。每个请求使用非空字符串 `id`，按连接内读取顺序逐条应答。下例按请求、响应交替排列。第三次请求前用户已通过 TUI 打开房间。
+
+```jsonl
+{"id":"1","method":"initialize","version":1}
+{"id":"1","result":{"version":1,"capabilities":["room.current"]}}
+{"id":"2","method":"room.current"}
+{"id":"2","result":{"room":null}}
+{"id":"3","method":"room.current"}
+{"id":"3","result":{"room":{"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8"}}}
+```
+
+- 仅在 `open` / `resume` 时从已展示的房间取三个标识。控制任务仅持有这份最新值的读取端，不接触消息、凭据、客户端或官方事件发送器。查询无远端请求。事件与查询分别传递，跨通道无到达顺序保证。
+- 停放、关闭当前房间、撤权或禁用后查询为空。旧房间迟到的关闭不影响新前台。短暂远端断线保留视图。官方重置登录会结束控制连接，后续账号需重新启动实验端。
+- 坏 JSON 和空白、缺失或非字符串 ID 分别返回 `invalid_json` 和 `invalid_id`，响应 ID 为空值。握手前查询返回 `not_initialized`。重复握手允许，错误版本返回 `unsupported_version` 且保留先前成功的握手。其余方法返回 `unknown_method`，包括发送和开房。
+- 请求上限为含换行的 4096 字节。超限、EOF 或单次写响应超过 5 秒时结束控制连接，丢弃未完成的请求行。控制端中断不触发重连或关闭事件流。
 
 ## 输出 v2
 
@@ -73,7 +97,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
   trap 'python3 -IB -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
   export HOME="$scratch/user" CODEX_HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" TMPDIR="$scratch/"
   export TERM=xterm-256color COLORTERM=truecolor
-  unset NO_COLOR CODEX_DOT_HOOK_SOCKET
+  unset NO_COLOR CODEX_DOT_HOOK_SOCKET CODEX_DOT_CONTROL_SOCKET
   mkdir -p "$HOME" "$CODEX_HOME" "$XDG_CACHE_HOME"
   python3 -IB .github/scripts/verify_cargo_workspace_manifests.py
   cd codex-rs
@@ -84,7 +108,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 )
 ```
 
-[三组对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版关闭、实验版开启。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前尚未连接，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
+[五组对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版全关、仅事件、仅控制和双开。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前事件通道尚未连接，控制通道可握手且房间为空，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
 
 ## H1 离线验收记录
 
@@ -132,3 +156,14 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 ### H2 复核后复测
 
 接收端退出后仅在旧帧仍存在时清空。补充开房时点、屏幕顺序和唯一性、逐帧代次、停放期间额外推送断言。临时注入错序、重复、跨代和停放期推送四个反例，均被拒绝。新构建 `runtime/bin/codex-dot-hook-h2` 的 UUID 为 `B7BAA5C2-EF18-338E-9FA7-EC2866C157BB`，与构建目标逐字节相同。Dot 专项 90/90、三组 PTY 对照 MATCH。完整套件和性能采样沿用前一次验收记录。
+
+## H3a-1 本机验收 · 2026-12-21
+
+基于 H2 `8183f76`。实验构建 `runtime/bin/codex-dot-hook-h3a1` 与 debug 目标逐字节相同，arm64 UUID 为 `C070F0E5-A22B-30FE-9727-18C0DE6CB0E9`。开发版链接器仍提示异常展开表较大。保留 H2 二进制。
+
+- Dot 专项 93/93，完整 TUI 7259 通过、10 跳过。Rust 格式、工作区清单、脚本 Ruff 检查通过。仅使用临时 Home、合成登录和回环服务。
+- 五组 PTY 对照 `MATCH`。每组主 Dot 和目录各 1 次、房间信息 6 次、消息读取 8 次（含 1 次 `after=m1`）、WebSocket 连接 2 次、输入心跳 1 次、消息提交 0 次。App Server、房间及目录抽查均无额外子进程。未配置控制变量时单独启用事件通道，H2 正常工作。
+- 控制单开与双开均验证开房前为空、首屏后只返回三个标识、停放为空、恢复后代次不变、关闭为空。双开时控制查询与事件首帧代次一致。拒绝 `send`、`dot.open` 和 `room.switch`，当前房间不变。
+- Rust 测试覆盖分段输入、坏帧、握手前查询、版本不符与重握手、超长行及写超时。使用官方测试房间核对换房、旧房迟到与关闭、撤权、禁用清空及登录重置断开。
+- 另两次临时 PTY 实验在首屏查询后关闭控制端，或把两个变量设为同一事件路径。两次均继续收到 H2 推送、补齐、重连、停放、恢复和关闭。两项不在默认五组脚本中。
+- 未使用真实账号或房间，未接入 Pi 或 Orca。此版仅支持握手与查询，文字发送留给 H3a-2。

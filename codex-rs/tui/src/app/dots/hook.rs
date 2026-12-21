@@ -1,5 +1,8 @@
 //! Opt-in observer of the foreground room after the TUI has applied a Dot event.
 //! Only the latest view matters. Never wait for a reader on the UI task.
+#[path = "hook_control.rs"]
+mod control;
+
 use super::HistoryState;
 use super::State;
 use crate::dot::Event;
@@ -58,7 +61,10 @@ impl Frame {
 }
 
 #[derive(Default)]
-pub(super) struct Hook(OnceCell<Option<watch::Sender<Latest>>>);
+pub(super) struct Hook {
+    output: OnceCell<Option<watch::Sender<Latest>>>,
+    control: control::Control,
+}
 
 #[derive(PartialEq)]
 struct View {
@@ -74,7 +80,7 @@ struct View {
 
 impl Hook {
     fn sender(&self) -> Option<&watch::Sender<Latest>> {
-        let tx = self.0.get()?.as_ref()?;
+        let tx = self.output.get()?.as_ref()?;
         if tx.is_closed() {
             if tx.borrow().is_some() {
                 tx.send_replace(None);
@@ -87,6 +93,13 @@ impl Hook {
     // Only retire the generation last exposed on this stream. A parked room
     // can lose membership while another room is already in the foreground.
     fn inactive(&self, generation: Option<Uuid>, source: Source) {
+        // park_dot always leaves the foreground. A backend reconnect may
+        // already have rotated its generation. Closing can also target a parked room.
+        self.control.clear(if source == Source::Parked {
+            None
+        } else {
+            generation
+        });
         let Some(tx) = self.sender() else { return };
         let Some(last) = tx.borrow().clone() else {
             return;
@@ -120,7 +133,10 @@ impl Hook {
     pub(super) fn logged_out(&self) -> Self {
         self.inactive(None, Source::LoginChanged);
         // Never attach the next account to the previous listener.
-        Self(OnceCell::from(None))
+        Self {
+            output: OnceCell::from(None),
+            control: control::Control::off(),
+        }
     }
 }
 
@@ -131,9 +147,6 @@ impl State {
         let Some(room) = &self.room else {
             return Source::State;
         };
-        if self.hook.0.get().is_some_and(Option::is_none) {
-            return Source::State;
-        }
         match event {
             Event::PresentHistory(id, snapshot) if *id == room.generation => {
                 if snapshot.is_some() {
@@ -187,7 +200,10 @@ impl State {
         {
             return;
         }
-        self.hook.0.get_or_init(start);
+        if matches!(source, Source::Open | Source::Resume) {
+            self.hook.control.present(&room.profile, room.generation);
+        }
+        self.hook.output.get_or_init(start);
         let Some(tx) = self.hook.sender() else { return };
         let last = tx.borrow().clone();
         let prior = last

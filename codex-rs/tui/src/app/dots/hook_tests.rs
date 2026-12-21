@@ -14,7 +14,7 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
     install_fixture_dot(&mut app, &mut tui, client);
     let dots = &mut app.threads.dots;
     let (tx, mut rx) = watch::channel(None);
-    assert!(dots.hook.0.set(Some(tx)).is_ok());
+    assert!(dots.hook.output.set(Some(tx)).is_ok());
     dots.observe(None, Source::Open);
     dots.observe(Some("other"), Source::Open);
     dots.room.as_mut().unwrap().history =
@@ -55,7 +55,7 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
         dots.room.as_mut().unwrap().messages.pop();
         dots.observe(Some("room"), Source::State);
     }
-    dots.hook.0.take();
+    dots.hook.output.take();
     publish(writer, rx).await?;
     let mut line = String::new();
     reader.read_to_string(&mut line).await?;
@@ -69,7 +69,7 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
 
 fn listen(dots: &State) -> watch::Receiver<Latest> {
     let (tx, rx) = watch::channel(None);
-    assert!(dots.hook.0.set(Some(tx)).is_ok());
+    assert!(dots.hook.output.set(Some(tx)).is_ok());
     dots.observe(Some("room"), Source::Open);
     rx
 }
@@ -161,15 +161,48 @@ async fn push_ids_exclude_history_replay_self_and_catchup() -> color_eyre::Resul
     Ok(())
 }
 
+async fn attach(
+    dots: &mut State,
+) -> std::io::Result<tokio::io::Lines<tokio::io::BufReader<UnixStream>>> {
+    use tokio::io::AsyncBufReadExt;
+    let (control, mut peer) = control::Control::pair()?;
+    dots.hook.control = control;
+    peer.write_all(b"{\"id\":\"i\",\"method\":\"initialize\",\"version\":1}\n")
+        .await?;
+    let mut lines = tokio::io::BufReader::new(peer).lines();
+    assert!(lines.next_line().await?.unwrap().contains("room.current"));
+    Ok(lines)
+}
+
+async fn current(
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<UnixStream>>,
+) -> std::io::Result<Value> {
+    lines
+        .get_mut()
+        .get_mut()
+        .write_all(b"{\"id\":\"r\",\"method\":\"room.current\"}\n")
+        .await?;
+    let response: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+    assert_eq!(response["id"], "r");
+    Ok(response["result"]["room"].clone())
+}
+
 #[tokio::test]
 async fn parked_and_stale_room_changes_never_publish_in_the_new_view() -> color_eyre::Result<()> {
     let mut app = make_test_app().await;
     let (mut server, client) = connect_fixture_dot(&mut app).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     install_fixture_dot(&mut app, &mut tui, client.clone());
+    let mut peer = attach(&mut app.threads.dots).await?;
+    assert!(current(&mut peer).await?.is_null());
     let mut rx = listen(&app.threads.dots);
     let first = app.threads.dots.room.as_ref().unwrap().generation;
+    assert_eq!(
+        current(&mut peer).await?,
+        json!({"dot_id":"dot","room_id":"room","generation":first})
+    );
     app.park_dot();
+    assert!(current(&mut peer).await?.is_null());
     assert_eq!(last(&mut rx)["origin"]["source"], "parked");
     let old = app.threads.dots.room.take().unwrap();
     app.threads.dots.parked.insert("dot".into(), old);
@@ -186,7 +219,9 @@ async fn parked_and_stale_room_changes_never_publish_in_the_new_view() -> color_
     assert!(!rx.has_changed()?);
     app.threads.dots.close_room("dot");
     assert!(!rx.has_changed()?);
+    assert_eq!(current(&mut peer).await?["room_id"], "other-room");
     Box::pin(app.revoke_dot_access(&mut tui, &mut server, "other")).await?;
+    assert!(current(&mut peer).await?.is_null());
     let closed = last(&mut rx);
     assert_eq!(closed["origin"]["source"], "closed");
     assert!(closed.get("messages").is_none());
@@ -200,7 +235,9 @@ async fn disabling_or_changing_login_invalidates_the_last_view() -> color_eyre::
         let (mut server, client) = connect_fixture_dot(&mut app).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         install_fixture_dot(&mut app, &mut tui, client);
+        let mut peer = attach(&mut app.threads.dots).await?;
         let mut rx = listen(&app.threads.dots);
+        assert!(current(&mut peer).await?.is_object());
         let id = app.threads.dots.room.as_ref().unwrap().generation;
         if disable {
             app.config
@@ -209,10 +246,16 @@ async fn disabling_or_changing_login_invalidates_the_last_view() -> color_eyre::
             app.sync_dot_availability();
             assert_ne!(app.threads.dots.room.as_ref().unwrap().generation, id);
             assert_eq!(last(&mut rx)["origin"]["source"], "disabled");
+            assert!(current(&mut peer).await?.is_null());
         } else {
             Box::pin(app.handle_dot(&mut tui, &mut server, Event::IdentityChanged(id))).await?;
             assert_eq!(last(&mut rx)["origin"]["source"], "login_changed");
-            assert!(app.threads.dots.hook.0.get().unwrap().is_none());
+            assert!(app.threads.dots.hook.output.get().unwrap().is_none());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), peer.next_line())
+                    .await??
+                    .is_none()
+            );
         }
         assert!(last(&mut rx).get("messages").is_none());
     }
@@ -273,7 +316,7 @@ async fn silent_reader_coalesces_and_disconnect_does_not_block_observation()
     dots.observe(Some("room"), Source::State);
     assert!(
         dots.hook
-            .0
+            .output
             .get()
             .unwrap()
             .as_ref()
