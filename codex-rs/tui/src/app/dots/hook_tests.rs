@@ -15,11 +15,11 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
     let dots = &mut app.threads.dots;
     let (tx, mut rx) = watch::channel(None);
     assert!(dots.hook.output.set(Some(tx)).is_ok());
-    dots.observe(None, Source::Open);
-    dots.observe(Some("other"), Source::Open);
+    dots.observe(None, Source::Open, &app.app_event_tx);
+    dots.observe(Some("other"), Source::Open, &app.app_event_tx);
     dots.room.as_mut().unwrap().history =
         HistoryState::AwaitingPresentation(OpenOrigin::Conversation);
-    dots.observe(Some("room"), Source::Open);
+    dots.observe(Some("room"), Source::Open, &app.app_event_tx);
     assert!(!rx.has_changed()?);
     let room = dots.room.as_mut().unwrap();
     room.history = HistoryState::Presented;
@@ -37,7 +37,7 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
             ]}
         }))?));
     }
-    dots.observe(Some("room"), Source::Open);
+    dots.observe(Some("room"), Source::Open, &app.app_event_tx);
     let event = rx.borrow_and_update().as_ref().unwrap().event();
     assert_eq!(event["messages"].as_array().unwrap().len(), 2);
     assert_eq!(event["messages"][0]["author"], "self");
@@ -46,14 +46,14 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
         event["messages"][1]["files"],
         json!([{"id":"file-1","name":"a.png","mime_type":"image/png"}])
     );
-    dots.observe(Some("room"), Source::State);
+    dots.observe(Some("room"), Source::State, &app.app_event_tx);
     assert!(!rx.has_changed()?);
 
     // A stalled reader must see the latest view, including removals.
     let (writer, mut reader) = UnixStream::pair()?;
     for _ in 0..2 {
         dots.room.as_mut().unwrap().messages.pop();
-        dots.observe(Some("room"), Source::State);
+        dots.observe(Some("room"), Source::State, &app.app_event_tx);
     }
     dots.hook.output.take();
     publish(writer, rx).await?;
@@ -67,10 +67,13 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
     Ok(())
 }
 
-fn listen(dots: &State) -> watch::Receiver<Latest> {
+fn listen(
+    dots: &mut State,
+    tx_app: &crate::app_event_sender::AppEventSender,
+) -> watch::Receiver<Latest> {
     let (tx, rx) = watch::channel(None);
     assert!(dots.hook.output.set(Some(tx)).is_ok());
-    dots.observe(Some("room"), Source::Open);
+    dots.observe(Some("room"), Source::Open, tx_app);
     rx
 }
 
@@ -109,7 +112,7 @@ async fn push_ids_exclude_history_replay_self_and_catchup() -> color_eyre::Resul
     let mut tui = crate::tui::test_support::make_test_tui()?;
     install_fixture_dot(&mut app, &mut tui, client);
     let id = app.threads.dots.room.as_ref().unwrap().generation;
-    let mut rx = listen(&app.threads.dots);
+    let mut rx = listen(&mut app.threads.dots, &app.app_event_tx);
     let a = row("a", "dot-member");
     let b = row("b", "dot-member");
     let old = row("old", "dot-member");
@@ -165,7 +168,7 @@ async fn attach(
     dots: &mut State,
 ) -> std::io::Result<tokio::io::Lines<tokio::io::BufReader<UnixStream>>> {
     use tokio::io::AsyncBufReadExt;
-    let (control, mut peer) = control::Control::pair()?;
+    let (control, mut peer) = control::Control::pair(false)?;
     dots.hook.control = control;
     peer.write_all(b"{\"id\":\"i\",\"method\":\"initialize\",\"version\":1}\n")
         .await?;
@@ -195,7 +198,7 @@ async fn parked_and_stale_room_changes_never_publish_in_the_new_view() -> color_
     install_fixture_dot(&mut app, &mut tui, client.clone());
     let mut peer = attach(&mut app.threads.dots).await?;
     assert!(current(&mut peer).await?.is_null());
-    let mut rx = listen(&app.threads.dots);
+    let mut rx = listen(&mut app.threads.dots, &app.app_event_tx);
     let first = app.threads.dots.room.as_ref().unwrap().generation;
     assert_eq!(
         current(&mut peer).await?,
@@ -211,7 +214,9 @@ async fn parked_and_stale_room_changes_never_publish_in_the_new_view() -> color_
     next.profile.id = "other".into();
     next.profile.messaging_room_id = "other-room".into();
     app.chat_widget.dot_room = Some("other-room".into());
-    app.threads.dots.observe(Some("other-room"), Source::Open);
+    app.threads
+        .dots
+        .observe(Some("other-room"), Source::Open, &app.app_event_tx);
     assert_eq!(last(&mut rx)["dot_id"], "other");
     let late = batch(first, vec![add(&row("late", "dot-member"))]);
     Box::pin(app.handle_dot(&mut tui, &mut server, late)).await?;
@@ -236,7 +241,7 @@ async fn disabling_or_changing_login_invalidates_the_last_view() -> color_eyre::
         let mut tui = crate::tui::test_support::make_test_tui()?;
         install_fixture_dot(&mut app, &mut tui, client);
         let mut peer = attach(&mut app.threads.dots).await?;
-        let mut rx = listen(&app.threads.dots);
+        let mut rx = listen(&mut app.threads.dots, &app.app_event_tx);
         assert!(current(&mut peer).await?.is_object());
         let id = app.threads.dots.room.as_ref().unwrap().generation;
         if disable {
@@ -270,7 +275,7 @@ async fn silent_reader_coalesces_and_disconnect_does_not_block_observation()
     let mut tui = crate::tui::test_support::make_test_tui()?;
     install_fixture_dot(&mut app, &mut tui, client);
     let dots = &mut app.threads.dots;
-    let mut rx = listen(dots);
+    let mut rx = listen(dots, &app.app_event_tx);
     assert_eq!(last(&mut rx)["sequence"], 1);
     let (writer, reader) = UnixStream::pair()?;
     let worker = tokio::spawn(publish(writer, rx.clone()));
@@ -285,7 +290,7 @@ async fn silent_reader_coalesces_and_disconnect_does_not_block_observation()
             ))?));
     }
     let now = std::time::Instant::now();
-    dots.observe(Some("room"), Source::History);
+    dots.observe(Some("room"), Source::History, &app.app_event_tx);
     let capture = now.elapsed();
     let now = std::time::Instant::now();
     let bytes = serde_json::to_vec(&last(&mut rx))?.len() + 1;
@@ -300,7 +305,7 @@ async fn silent_reader_coalesces_and_disconnect_does_not_block_observation()
                 &format!("tail-{i}"),
                 "dot-member",
             ))?));
-        dots.observe(Some("room"), Source::Reconcile);
+        dots.observe(Some("room"), Source::Reconcile, &app.app_event_tx);
     }
     let newest = last(&mut rx);
     assert_eq!(newest["sequence"], 34);
@@ -313,7 +318,7 @@ async fn silent_reader_coalesces_and_disconnect_does_not_block_observation()
             .await??
             .is_err()
     );
-    dots.observe(Some("room"), Source::State);
+    dots.observe(Some("room"), Source::State, &app.app_event_tx);
     assert!(
         dots.hook
             .output
@@ -348,5 +353,111 @@ async fn stalled_socket_expires_even_without_another_update() -> color_eyre::Res
     drop(tx);
     let error = publish(writer, rx).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_the_view_after_an_external_send_was_queued() -> color_eyre::Result<()> {
+    use crate::app_event::AppEvent;
+    use crate::app_event_sender::AppEventSender;
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::time::timeout;
+
+    let mut app = make_test_app().await;
+    let (mut server, client) = connect_fixture_dot(&mut app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    install_fixture_dot(&mut app, &mut tui, client);
+    let (control, peer) = control::Control::pair(true)?;
+    let mut lines = tokio::io::BufReader::new(peer).lines();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let dots = &mut app.threads.dots;
+    dots.hook.control = control;
+    let generation = dots.room.as_ref().unwrap().generation;
+    dots.observe(Some("room"), Source::Open, &AppEventSender::new(tx));
+    let send = json!({"id":"call","method":"message.send","room_id":"room","generation":generation,"text":"private"});
+    lines
+        .get_mut()
+        .get_mut()
+        .write_all(
+            format!("{{\"id\":\"init\",\"method\":\"initialize\",\"version\":1}}\n{send}\n")
+                .as_bytes(),
+        )
+        .await?;
+    assert!(lines.next_line().await?.unwrap().contains("message.send"));
+    let Some(AppEvent::Dot(event)) = timeout(Duration::from_secs(2), events.recv()).await? else {
+        panic!("no dispatch");
+    };
+    assert_eq!(format!("{event:?}"), "DotHookSend");
+    app.park_dot();
+    Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
+    let response: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+    assert_eq!(
+        response,
+        json!({"id":"call","result":{"status":"failed","reason":"stale_room"}})
+    );
+    let room = app.threads.dots.room.as_ref().unwrap();
+    assert!(room.pending_sends.is_empty() && room.retries.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_rejects_partial_payloads_and_does_not_replay_unknown_delivery()
+-> color_eyre::Result<()> {
+    use crate::app_event::AppEvent;
+    use crate::app_event_sender::AppEventSender;
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::time::timeout;
+
+    let (control, mut peer) = control::Control::pair(true)?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let generation = Uuid::new_v4();
+    let profile = crate::dot::transport::Profile {
+        id: "dot".into(),
+        display_name: "Dot".into(),
+        messaging_room_id: "room".into(),
+    };
+    control.present(&profile, generation, &AppEventSender::new(tx));
+    let send = json!({"id":"call","method":"message.send","room_id":"room","generation":generation,"text":"literal"});
+    let mut extra = send.clone();
+    extra["reply_to"] = json!("m1");
+    let mut blank = send.clone();
+    blank["text"] = json!("  \n");
+    let mut stale = send.clone();
+    stale["generation"] = json!(Uuid::new_v4());
+    let init = json!({"id":"hello","method":"initialize","version":1});
+    peer.write_all(
+        format!("{send}\n{init}\n{extra}\n{blank}\n{stale}\n{send}\n{send}\n").as_bytes(),
+    )
+    .await?;
+    let mut lines = tokio::io::BufReader::new(peer).lines();
+    let Some(AppEvent::Dot(Event::HookSend(command))) =
+        timeout(Duration::from_secs(2), events.recv()).await?
+    else {
+        panic!("no dispatch");
+    };
+    assert_eq!(command.text, "literal");
+    let attempt = Uuid::new_v4();
+    command.accepted.send(Ok(attempt)).unwrap();
+    drop(command.confirmed);
+    for expected in [
+        json!({"id":"call","error":"not_initialized"}),
+        json!({"id":"hello","result":{"version":1,"capabilities":["room.current","message.send"]}}),
+        json!({"id":"call","result":{"status":"failed","reason":"invalid_params"}}),
+        json!({"id":"call","result":{"status":"failed","reason":"invalid_params"}}),
+        json!({"id":"call","result":{"status":"failed","reason":"stale_room"}}),
+        json!({"id":"call","result":{"status":"accepted","attempt_id":attempt}}),
+        json!({"id":"call","result":{"status":"unknown","attempt_id":attempt}}),
+        json!({"id":"call","error":"duplicate_id"}),
+    ] {
+        let actual: Value = serde_json::from_str(
+            &timeout(Duration::from_secs(2), lines.next_line())
+                .await??
+                .unwrap(),
+        )?;
+        assert_eq!(actual, expected);
+    }
+    assert!(events.is_empty());
     Ok(())
 }

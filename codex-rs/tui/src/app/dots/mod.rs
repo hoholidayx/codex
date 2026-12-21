@@ -833,6 +833,12 @@ impl App {
             Event::ReactionFinished(message, attempt, delivery) => {
                 self.finish_dot_reaction(tui, message, attempt, delivery)
             }
+            #[cfg(unix)]
+            Event::HookSend(request) => {
+                if !request.submit(self, tui, server) {
+                    return Ok(());
+                }
+            }
             Event::Send {
                 room,
                 draft,
@@ -912,9 +918,11 @@ impl App {
             self.update_exchange();
             self.resolve_dot_links(server);
             #[cfg(unix)]
-            self.threads
-                .dots
-                .observe(self.chat_widget.dot_room.as_deref(), source);
+            self.threads.dots.observe(
+                self.thread_views.current().chat_widget.dot_room.as_deref(),
+                source,
+                &self.app_event_tx,
+            );
         }
         tui.frame_requester().schedule_frame();
         Ok(())

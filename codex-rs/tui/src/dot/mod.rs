@@ -57,6 +57,15 @@ pub(crate) struct RetryDraft {
     pub composer_revision: Option<u64>,
 }
 
+#[cfg(unix)]
+pub(crate) struct HookSend {
+    pub room: String,
+    pub generation: Uuid,
+    pub text: String,
+    pub accepted: tokio::sync::oneshot::Sender<Result<Uuid, &'static str>>,
+    pub confirmed: tokio::sync::oneshot::Sender<String>,
+}
+
 /// Events never include room contents or credentials in diagnostics.
 pub(crate) enum Event {
     React(Uuid, String, Option<String>),
@@ -80,6 +89,8 @@ pub(crate) enum Event {
     Loaded(Uuid, anyhow::Result<Option<Box<LoadedRoom>>>),
     PresentHistory(Uuid, Option<Snapshot>),
     Refreshed(Uuid, anyhow::Result<Snapshot>),
+    #[cfg(unix)]
+    HookSend(HookSend),
     Send {
         room: String,
         draft: Box<crate::chatwidget::UserMessage>,
@@ -144,6 +155,8 @@ impl std::fmt::Debug for Event {
             Self::Loaded(..) => "DotLoaded",
             Self::PresentHistory(..) => "DotPresentHistory",
             Self::Refreshed(..) => "DotRefreshed",
+            #[cfg(unix)]
+            Self::HookSend(_) => "DotHookSend",
             Self::Send { .. } => "DotSend",
             Self::FilePreview(..) => "DotFilePreview",
             Self::UploadPreview { .. } => "DotUploadPreview",

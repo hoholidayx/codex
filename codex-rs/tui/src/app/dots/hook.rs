@@ -92,7 +92,7 @@ impl Hook {
 
     // Only retire the generation last exposed on this stream. A parked room
     // can lose membership while another room is already in the foreground.
-    fn inactive(&self, generation: Option<Uuid>, source: Source) {
+    fn inactive(&mut self, generation: Option<Uuid>, source: Source) {
         // park_dot always leaves the foreground. A backend reconnect may
         // already have rotated its generation. Closing can also target a parked room.
         self.control.clear(if source == Source::Parked {
@@ -118,19 +118,19 @@ impl Hook {
         })));
     }
 
-    pub(super) fn park(&self, generation: Uuid) {
+    pub(super) fn park(&mut self, generation: Uuid) {
         self.inactive(Some(generation), Source::Parked);
     }
 
-    pub(super) fn close(&self, generation: Uuid) {
+    pub(super) fn close(&mut self, generation: Uuid) {
         self.inactive(Some(generation), Source::Closed);
     }
 
-    pub(super) fn disabled(&self) {
+    pub(super) fn disabled(&mut self) {
         self.inactive(None, Source::Disabled);
     }
 
-    pub(super) fn logged_out(&self) -> Self {
+    pub(super) fn logged_out(&mut self) -> Self {
         self.inactive(None, Source::LoginChanged);
         // Never attach the next account to the previous listener.
         Self {
@@ -193,7 +193,12 @@ impl State {
         }
     }
 
-    pub(super) fn observe(&self, active: Option<&str>, mut source: Source) {
+    pub(super) fn observe(
+        &mut self,
+        active: Option<&str>,
+        mut source: Source,
+        tx: &crate::app_event_sender::AppEventSender,
+    ) {
         let Some(room) = &self.room else { return };
         if room.history != HistoryState::Presented
             || active != Some(room.profile.messaging_room_id.as_str())
@@ -201,8 +206,11 @@ impl State {
             return;
         }
         if matches!(source, Source::Open | Source::Resume) {
-            self.hook.control.present(&room.profile, room.generation);
+            self.hook
+                .control
+                .present(&room.profile, room.generation, tx);
         }
+        self.hook.control.observe_send(room);
         self.hook.output.get_or_init(start);
         let Some(tx) = self.hook.sender() else { return };
         let last = tx.borrow().clone();

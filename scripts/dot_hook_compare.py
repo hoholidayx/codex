@@ -37,6 +37,8 @@ live = threading.Event()
 connected = threading.Event()
 sockets = []
 history = []
+posted = []
+release_ack = threading.Event()
 
 
 def message(n, text):
@@ -78,8 +80,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
 
     def respond(self):
         path = urllib.parse.urlsplit(self.path).path.removeprefix("/backend-api")
-        if self.headers.get("content-length"):
-            self.rfile.read(int(self.headers["content-length"]))
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
         calls[(self.command, path)] += 1
         if path == "/socket":
             key = (
@@ -149,7 +150,18 @@ class Mock(http.server.BaseHTTPRequestHandler):
             prefix + "/read": {},
             "/models": {"models": []},
         }.get(path)
-        if path == prefix + "/messages":
+        if path == prefix + "/messages" and self.command == "POST":
+            request = json.loads(body)
+            posted.append(request)
+            data = message(4 + len(posted), request["content"]["text"])
+            data.update(account_user_id="viewer", request_id=request["request_id"])
+            if len(posted) == 2:
+                # Do not release the POST until the controller has observed
+                # the live confirmation, so the ordering is deterministic.
+                push_row(data)
+                if not release_ack.wait(8):
+                    return
+        elif path == prefix + "/messages":
             params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             history.append(params)
             if live.is_set():
@@ -187,7 +199,22 @@ def procs(pid):
     return sorted(walk(pid))
 
 
-def run(exe, enabled=False, control=False):
+def push_row(row):
+    send_ws(
+        sockets[-1],
+        {
+            "topic_id": topic,
+            "payload": {
+                "type": "calpico-message-add",
+                "payload": {"room_id": room, "message": row},
+            },
+        },
+    )
+
+
+def run(exe, enabled=False, control=False, sending=False):
+    posted.clear()
+    release_ack.clear()
     live.clear()
     connected.clear()
     history.clear()
@@ -228,6 +255,8 @@ def run(exe, enabled=False, control=False):
 
         if control:
             env["CODEX_DOT_CONTROL_SOCKET"] = control_path
+        if sending:
+            env["CODEX_DOT_ALLOW_SEND"] = "1"
         if enabled:
             env["CODEX_DOT_HOOK_SOCKET"] = path
 
@@ -343,6 +372,12 @@ screen_reader_detection_done = true
                 assert "dot.snapshot" not in raw and "dot.inactive" not in raw
                 st.feed(raw)
 
+        def wait_for_screen(marker):
+            deadline = now() + 6
+            while marker not in " ".join(s.display):
+                assert now() < deadline, ("missing screen marker", marker)
+                read(0.1)
+
         def check_transcript(count):
             markers = ["N1A-MOCK-ROOM", "MISSED-2", "DELIVERED-3", "RECONNECT-4"]
             found = re.findall("|".join(map(re.escape, markers)), " ".join(s.display))
@@ -364,23 +399,28 @@ screen_reader_detection_done = true
         empty = {"result": {"room": None}}
         try:
             read(3)
+            wait_for_screen("for shortcuts")
             if control:
                 channel, _ = controller.accept()
                 channel.settimeout(2)
-                replies = channel.makefile("rb")
+                replies = channel.makefile("rb", buffering=0)
                 assert query() == {"error": "not_initialized"}
+                capabilities = ["room.current"]
+                if sending:
+                    capabilities.append("message.send")
                 assert query("initialize", version=1) == {
-                    "result": {"version": 1, "capabilities": ["room.current"]}
+                    "result": {"version": 1, "capabilities": capabilities}
                 }
                 assert query() == empty
             p.sendcontrol("u")
             read(0.25)
             p.send("/dot")
             read(0.5)
-            assert "open your Dot" in " ".join(s.display)
+            wait_for_screen("open your Dot")
             assert not select.select([listener], [], [], 0)[0], "connected before /dot"
             p.send("\r")
             read(3)
+            wait_for_screen("N1A-MOCK-ROOM")
             check_transcript(1)
             assert connected.is_set()
             if control:
@@ -391,6 +431,11 @@ screen_reader_detection_done = true
                 assert identity["generation"]
                 for method in ["send", "dot.open", "room.switch"]:
                     assert query(method, text="forbidden") == {
+                        "error": "unknown_method"
+                    }
+                target = {"room_id": room, "generation": identity["generation"]}
+                if not sending:
+                    assert query("message.send", **target, text="forbidden") == {
                         "error": "unknown_method"
                     }
                 assert query() == selected
@@ -441,16 +486,7 @@ screen_reader_detection_done = true
             send_ws(sockets[0], subscribed)
             read(0.75)
             live.set()
-            send_ws(
-                sockets[0],
-                {
-                    "topic_id": topic,
-                    "payload": {
-                        "type": "calpico-message-add",
-                        "payload": {"room_id": room, "message": m3},
-                    },
-                },
-            )
+            push_row(m3)
             read(4)
             assert any(q.get("after") == ["m1"] for q in history), history
             check_transcript(3)
@@ -482,6 +518,11 @@ screen_reader_detection_done = true
             read(1)
             if control:
                 assert query() == empty
+            if sending:
+                assert (
+                    query("message.send", **target, text="parked")["result"]["reason"]
+                    == "stale_room"
+                )
             if enabled:
                 until("parked")
             p.send("\x1f")
@@ -491,6 +532,74 @@ screen_reader_detection_done = true
                 assert query() == selected
             if enabled:
                 until("resume")
+            if sending:
+                text = "/agents\n原文  with spaces "
+
+                def send_text():
+                    return query("message.send", **target, text=text)["result"]
+
+                p.send("KEEP-DRAFT")
+                read(0.6)
+                assert send_text() == {"status": "failed", "reason": "draft_conflict"}
+                assert "KEEP-DRAFT" in " ".join(s.display)
+                p.sendcontrol("u")
+                read(0.6)
+                assert not posted
+                attempts = set()
+                for n in [5, 6]:
+                    accepted = send_text()
+                    assert accepted["status"] == "accepted", accepted
+                    attempt = accepted["attempt_id"]
+                    assert attempt not in attempts
+                    attempts.add(attempt)
+                    # Keep draining the PTY while the official UI paints a
+                    # local echo. Blocking on the control socket can stall it.
+                    deadline = now() + 5
+                    while not select.select([channel], [], [], 0)[0]:
+                        assert now() < deadline, ("missing confirmation", n)
+                        read(0.1)
+                    final = json.loads(replies.readline())
+                    assert final == {
+                        "id": str(serial),
+                        "result": {
+                            "status": "confirmed",
+                            "attempt_id": attempt,
+                            "message_id": f"m{n}",
+                        },
+                    }, final
+                    assert posted[-1] == {
+                        "content": {"text": text, "attachments": []},
+                        "request_id": attempt,
+                        "idempotency_token": attempt,
+                    }
+                    if n == 6:
+                        release_ack.set()
+                    read(0.6)
+                    if enabled:
+                        for _ in range(12):
+                            event = receive()
+                            assert not event["origin"].get("push_ids")
+                            if event["messages"][-1]["id"] == f"m{n}":
+                                break
+                        echoes = [m for m in event["messages"] if m["author"] == "self"]
+                        assert [(m["id"], m["text"]) for m in echoes] == [
+                            (f"m{i}", text) for i in range(5, n + 1)
+                        ]
+                push_row(message(7, "DOT-REPLY"))
+                read(1)
+                if enabled:
+                    reply = until("push")
+                    assert reply["origin"]["push_ids"] == ["m7"]
+                    assert reply["messages"][-1]["author"] == "dot"
+                    assert [m["id"] for m in reply["messages"]] == [
+                        f"m{i}" for i in range(1, 8)
+                    ]
+                assert query() == selected
+                assert "DOT-REPLY" in " ".join(s.display)
+                print(
+                    "H3a-2 verified HTTP-first, live-first, and separate Dot reply",
+                    flush=True,
+                )
             dotchildren = procs(p.pid)
             p.send("/agents")
             read(0.65)
@@ -522,6 +631,7 @@ screen_reader_detection_done = true
             print(calls)
             raise
         finally:
+            release_ack.set()
             if replies:
                 replies.close()
             if channel:
@@ -548,7 +658,9 @@ screen_reader_detection_done = true
             history.copy(),
         )
         print("CLI, app-server, /dot and /agents:", stats, flush=True)
-        assert calls["GET", "/socket"] == 2 and calls["POST", prefix + "/messages"] == 0
+        assert calls["GET", "/socket"] == 2 and calls["POST", prefix + "/messages"] == (
+            2 if sending else 0
+        )
         assert "dot-native" not in appchildren + dotchildren + agentchildren
         return stats
 
@@ -568,5 +680,12 @@ if __name__ == "__main__":
                 )
                 assert observed == baseline, (events, control)
             print("MATCH")
+            for events in [True, False]:
+                run(
+                    str(Path(sys.argv[2]).resolve()),
+                    enabled=events,
+                    control=True,
+                    sending=True,
+                )
         finally:
             server.shutdown()

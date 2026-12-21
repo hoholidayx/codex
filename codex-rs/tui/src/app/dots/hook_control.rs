@@ -1,5 +1,7 @@
-//! A read-only local control stream. The task sees only the presented room's
-//! identity. It has no client, message history or AppEvent sender.
+//! Local, sequential control protocol. Sending needs a separate opt-in.
+#[path = "hook_send.rs"]
+mod send;
+use crate::app_event_sender::AppEventSender;
 use crate::dot::transport::Profile;
 use serde_json::Value;
 use serde_json::json;
@@ -23,9 +25,13 @@ struct Current {
     dot_id: String,
     room_id: String,
     generation: Uuid,
+    #[serde(skip)]
+    dispatch: Option<AppEventSender>,
 }
 
 struct Connection {
+    pending: Option<send::Pending>,
+    allow_send: bool,
     room: watch::Sender<Option<Current>>,
     _task: AbortOnDropHandle<()>,
 }
@@ -50,13 +56,16 @@ impl Default for Control {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 return;
             };
+            let allow_send = std::env::var_os("CODEX_DOT_ALLOW_SEND").is_some_and(|v| v == "1");
             let (room, rx) = watch::channel(None);
             let task = runtime.spawn(async move {
                 if let Ok(stream) = UnixStream::connect(path).await {
-                    let _ = serve(stream, rx).await;
+                    let _ = serve(stream, rx, allow_send).await;
                 }
             });
             control = Self(Some(Connection {
+                pending: None,
+                allow_send,
                 room,
                 _task: AbortOnDropHandle::new(task),
             }));
@@ -70,59 +79,102 @@ impl Control {
         Self(None)
     }
 
-    pub(super) fn present(&self, profile: &Profile, generation: Uuid) {
+    pub(super) fn present(&self, profile: &Profile, generation: Uuid, tx: &AppEventSender) {
         if let Some(conn) = &self.0 {
             let _ = conn.room.send(Some(Current {
                 dot_id: profile.id.clone(),
                 room_id: profile.messaging_room_id.clone(),
                 generation,
+                dispatch: conn.allow_send.then(|| tx.clone()),
             }));
         }
     }
 
-    pub(super) fn clear(&self, generation: Option<Uuid>) {
-        if let Some(conn) = &self.0 {
-            conn.room.send_if_modified(|current| {
-                if current
-                    .as_ref()
-                    .is_some_and(|r| generation.is_none_or(|g| g == r.generation))
-                {
-                    *current = None;
-                    return true;
+    pub(super) fn clear(&mut self, generation: Option<Uuid>) {
+        let Some(conn) = &mut self.0 else { return };
+        if conn.room.send_if_modified(|current| {
+            if current
+                .as_ref()
+                .is_some_and(|r| generation.is_none_or(|g| g == r.generation))
+            {
+                *current = None;
+                return true;
+            }
+            false
+        }) {
+            conn.pending = None;
+        }
+    }
+}
+
+struct Session {
+    ready: bool,
+    allow_send: bool,
+    sent: std::collections::HashSet<String>,
+}
+
+impl Session {
+    async fn reply(
+        &mut self,
+        line: &[u8],
+        room: &watch::Receiver<Option<Current>>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> io::Result<Value> {
+        let Ok(req) = serde_json::from_slice::<Value>(line) else {
+            return Ok(json!({"id":null,"error":"invalid_json"}));
+        };
+        let Some(id) = req["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return Ok(json!({"id":null,"error":"invalid_id"}));
+        };
+        Ok(match req["method"].as_str() {
+            Some("initialize") if req["version"] == 1 => {
+                self.ready = true;
+                let mut capabilities = vec!["room.current"];
+                if self.allow_send {
+                    capabilities.push("message.send");
                 }
-                false
-            });
-        }
+                json!({"id":id,"result":{"version":1,"capabilities":capabilities}})
+            }
+            Some("initialize") => json!({"id":id,"error":"unsupported_version"}),
+            Some("room.current") if self.ready => {
+                let current = room.borrow().clone();
+                json!({"id":id,"result":{"room":current}})
+            }
+            Some("room.current") => json!({"id":id,"error":"not_initialized"}),
+            Some("message.send") if self.allow_send => {
+                if !self.ready {
+                    json!({"id":id,"error":"not_initialized"})
+                } else {
+                    let current = room.borrow().clone();
+                    return send::request(id, &req, current, &mut self.sent, write).await;
+                }
+            }
+            _ => json!({"id":id,"error":"unknown_method"}),
+        })
     }
 }
 
-fn reply(line: &[u8], ready: &mut bool, room: &watch::Receiver<Option<Current>>) -> Value {
-    let Ok(req) = serde_json::from_slice::<Value>(line) else {
-        return json!({"id":null,"error":"invalid_json"});
-    };
-    let Some(id) = req["id"].as_str().filter(|s| !s.trim().is_empty()) else {
-        return json!({"id":null,"error":"invalid_id"});
-    };
-    match req["method"].as_str() {
-        Some("initialize") if req["version"] == 1 => {
-            *ready = true;
-            json!({"id":id,"result":{"version":1,"capabilities":["room.current"]}})
-        }
-        Some("initialize") => json!({"id":id,"error":"unsupported_version"}),
-        Some("room.current") if *ready => {
-            let current = room.borrow().clone();
-            json!({"id":id,"result":{"room":current}})
-        }
-        Some("room.current") => json!({"id":id,"error":"not_initialized"}),
-        _ => json!({"id":id,"error":"unknown_method"}),
-    }
+async fn respond(write: &mut tokio::net::unix::OwnedWriteHalf, response: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(response)?;
+    bytes.push(b'\n');
+    tokio::time::timeout(Duration::from_secs(5), write.write_all(&bytes))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-async fn serve(stream: UnixStream, room: watch::Receiver<Option<Current>>) -> io::Result<()> {
+async fn serve(
+    stream: UnixStream,
+    room: watch::Receiver<Option<Current>>,
+    allow_send: bool,
+) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
-    let mut ready = false;
+    let mut session = Session {
+        ready: false,
+        allow_send,
+        sent: Default::default(),
+    };
     loop {
         line.clear();
         (&mut reader)
@@ -133,24 +185,23 @@ async fn serve(stream: UnixStream, room: watch::Receiver<Option<Current>>) -> io
             // EOF or an oversized frame. Never interpret a suffix as a new request.
             return Ok(());
         }
-        let mut bytes = serde_json::to_vec(&reply(&line, &mut ready, &room))?;
-        bytes.push(b'\n');
-        tokio::time::timeout(Duration::from_secs(5), write.write_all(&bytes))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let response = session.reply(&line, &room, &mut write).await?;
+        respond(&mut write, &response).await?;
     }
 }
 
 #[cfg(test)]
 impl Control {
-    pub(super) fn pair() -> io::Result<(Self, UnixStream)> {
+    pub(super) fn pair(allow_send: bool) -> io::Result<(Self, UnixStream)> {
         let (client, peer) = UnixStream::pair()?;
         let (room, rx) = watch::channel(None);
         let task = tokio::spawn(async move {
-            let _ = serve(client, rx).await;
+            let _ = serve(client, rx, allow_send).await;
         });
         Ok((
             Self(Some(Connection {
+                pending: None,
+                allow_send,
                 room,
                 _task: AbortOnDropHandle::new(task),
             })),
@@ -166,7 +217,7 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_protocol_handles_fragments_errors_and_rehandshake() -> io::Result<()> {
-        let (_control, mut peer) = Control::pair()?;
+        let (_control, mut peer) = Control::pair(false)?;
         peer.write_all(b"{bad}\n\xff\n{}\n{\"id\":\"one\",").await?;
         peer.write_all(
             br#""method":"room.current"}
@@ -206,7 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_frame_closes_only_control_stream() -> io::Result<()> {
-        let (_control, mut peer) = Control::pair()?;
+        let (_control, mut peer) = Control::pair(false)?;
         peer.write_all(&[b'x'; MAX_LINE as usize]).await?;
         assert_eq!(peer.read(&mut [0; 1]).await?, 0);
         Ok(())
@@ -221,7 +272,7 @@ mod tests {
         peer.shutdown().await?;
         let (_room, rx) = watch::channel(None);
         assert_eq!(
-            serve(client, rx).await.unwrap_err().kind(),
+            serve(client, rx, false).await.unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
         Ok(())
