@@ -240,7 +240,6 @@ mod conversation_workspace;
 mod daemon_menu;
 mod daybreak;
 mod dots;
-pub(crate) use dots::native as native_room;
 mod empty_state_policy;
 mod event_dispatch;
 mod exit_summary;

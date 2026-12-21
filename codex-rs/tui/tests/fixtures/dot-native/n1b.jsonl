@@ -1,2 +1,0 @@
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1}}
-{"jsonrpc":"2.0","id":"list","method":"dot/list"}

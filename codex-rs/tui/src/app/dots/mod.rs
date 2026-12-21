@@ -10,9 +10,10 @@ mod directory;
 mod directory_tests;
 pub(super) use directory::Discovery;
 mod history;
+#[cfg(unix)]
+mod hook;
 mod images;
 mod links;
-pub(crate) mod native;
 mod reactions;
 mod replies;
 mod reply_history;
@@ -39,6 +40,8 @@ use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct State {
+    #[cfg(unix)]
+    hook: hook::Hook,
     pub(super) directory: directory::Directory,
     primary_id: Option<String>,
     pub(super) memberships: HashMap<ThreadId, String>,
@@ -124,33 +127,6 @@ struct Room {
 }
 
 impl Room {
-    fn new(history: HistoryState, generation: Uuid, profile: Profile, client: Client) -> Self {
-        Self {
-            history,
-            previews: Default::default(),
-            reactions: HashMap::new(),
-            profile,
-            client,
-            input: None,
-            retry_draft: None,
-            reply_histories: Vec::new(),
-            reply_target: None,
-            reply_draft_source: None,
-            bookmark: None,
-            generation,
-            links: Default::default(),
-            messages: Vec::new(),
-            pending_sends: Vec::new(),
-            sends: sending::SendQueue::default(),
-            viewer: String::new(),
-            before: None,
-            paging: None,
-            member: String::new(),
-            sync: Default::default(),
-            retries: VecDeque::new(),
-        }
-    }
-
     fn append_new_messages(&mut self, messages: impl IntoIterator<Item = Message>) {
         self.store_messages(messages, history::Window::OlderRoom);
         self.messages.sort_by_key(|message| message.created_at);
@@ -558,7 +534,30 @@ impl App {
                                 room.profile = profile;
                                 room
                             }
-                            slot @ None => slot.insert(Room::new(history, id, profile, client)),
+                            slot @ None => slot.insert(Room {
+                                history,
+                                previews: Default::default(),
+                                reactions: HashMap::new(),
+                                profile,
+                                client,
+                                input: None,
+                                retry_draft: None,
+                                reply_histories: Vec::new(),
+                                reply_target: None,
+                                reply_draft_source: None,
+                                bookmark: None,
+                                generation: id,
+                                links: Default::default(),
+                                messages: Vec::new(),
+                                pending_sends: Vec::new(),
+                                sends: sending::SendQueue::default(),
+                                viewer: String::new(),
+                                before: None,
+                                paging: None,
+                                member: String::new(),
+                                sync: Default::default(),
+                                retries: VecDeque::new(),
+                            }),
                         };
                         let generation = room.generation;
                         // Queue initial history before forwarding live updates.
@@ -910,6 +909,10 @@ impl App {
             }
             self.update_exchange();
             self.resolve_dot_links(server);
+            #[cfg(unix)]
+            self.threads
+                .dots
+                .observe(self.chat_widget.dot_room.as_deref());
         }
         tui.frame_requester().schedule_frame();
         Ok(())

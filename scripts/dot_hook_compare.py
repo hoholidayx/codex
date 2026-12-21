@@ -7,6 +7,7 @@ import hashlib
 import http.server
 import json
 import select
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -20,7 +21,7 @@ import pexpect
 import pyte
 
 profile = '(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:*"))'
-sandbox = ["/usr/bin/sandbox-exec", "-p", profile]
+
 room = "00000000-0000-4000-b000-000000000001"
 entry = {
     "id": "dot",
@@ -31,6 +32,37 @@ entry = {
 }
 prefix = "/messaging/rooms/" + room
 calls = collections.Counter()
+live = threading.Event()
+connected = threading.Event()
+sockets = []
+history = []
+
+
+def message(n, text):
+    at = f"2026-01-01T09:00:0{n}Z"
+    return {
+        "id": f"m{n}",
+        "role": "user",
+        "account_user_id": "member",
+        "created_at": at,
+        "updated_at": at,
+        "content": {"text": text},
+    }
+
+
+m2 = message(2, "MISSED-2")
+m3 = message(3, "DELIVERED-3")
+m4 = message(4, "RECONNECT-4")
+
+
+def send_ws(conn, payload):
+    raw = json.dumps([payload]).encode()
+    size = bytes([len(raw)]) if len(raw) < 126 else b"~" + len(raw).to_bytes(2, "big")
+    conn.sendall(bytes([129]) + size + raw)
+
+
+topic = "calpico-chatgpt-messaging"
+subscribed = {"id": 2, "reply": {"topic_id": topic, "last_offset": "base"}}
 
 
 class Mock(http.server.BaseHTTPRequestHandler):
@@ -62,8 +94,13 @@ class Mock(http.server.BaseHTTPRequestHandler):
                 base64.b64encode(hashlib.sha1(key).digest()).decode(),
             )
             self.end_headers()
-            self.connection.settimeout(8)
+            self.connection.settimeout(30)
             try:
+                if self.connection.recv(4096):
+                    sockets.append(self.connection)
+                    if len(sockets) == 2:
+                        send_ws(self.connection, subscribed)
+                    connected.set()
                 while self.connection.recv(4096):
                     pass
             except OSError:
@@ -111,6 +148,17 @@ class Mock(http.server.BaseHTTPRequestHandler):
             prefix + "/read": {},
             "/models": {"models": []},
         }.get(path)
+        if path == prefix + "/messages":
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            history.append(params)
+            if live.is_set():
+                if "after" in params:
+                    data["items"] = []
+                rows = [m2, m3]
+                if len(sockets) == 2:
+                    rows.append(m4)
+                after = params.get("after", [""])[0]
+                data["items"].extend(m for m in rows if m["id"] > after)
         b = json.dumps(data or {}).encode()
         self.send_response(200 if data is not None else 404)
         self.send_header("Content-Type", "application/json")
@@ -138,8 +186,22 @@ def procs(pid):
     return sorted(walk(pid))
 
 
-def run(exe):
-    with tempfile.TemporaryDirectory() as td:
+def run(exe, enabled=False):
+    live.clear()
+    connected.clear()
+    history.clear()
+    sockets.clear()
+    with tempfile.TemporaryDirectory() as td, socket.socket(socket.AF_UNIX) as listener:
+        path = str(Path(td).resolve() / "hook.sock")
+        listener.bind(path)
+        listener.listen(1)
+        listener.settimeout(2)
+        sandbox = [
+            "/usr/bin/sandbox-exec",
+            "-p",
+            profile
+            + f'(allow network-outbound (remote unix-socket (literal "{path}")))',
+        ]
         work = Path(td) / "work"
         work.mkdir()
         home = Path(td) / "home"
@@ -153,6 +215,9 @@ def run(exe):
             "LANG": "en_US.UTF-8",
             "XDG_CACHE_HOME": td,
         }
+
+        if enabled:
+            env["CODEX_DOT_HOOK_SOCKET"] = path
 
         def b64(o):
             return base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")
@@ -239,6 +304,7 @@ screen_reader_detection_done = true
             finally:
                 if a.poll() is None:
                     a.kill()
+        assert not select.select([listener], [], [], 0)[0]
         p = pexpect.spawn(
             sandbox[0],
             sandbox[1:] + [exe, "--no-daemon", "--no-alt-screen"],
@@ -262,7 +328,7 @@ screen_reader_detection_done = true
                     p.send("\x1b[1;1R")
                 if "\x1b[c" in raw:
                     p.send("\x1b[?1;2c")
-                assert '"protocol_version"' not in raw and "dot-native" not in raw
+                assert "dot.snapshot" not in raw
                 st.feed(raw)
 
         try:
@@ -275,6 +341,69 @@ screen_reader_detection_done = true
             p.send("\r")
             read(3)
             assert "N1A-MOCK-ROOM" in " ".join(s.display)
+            assert connected.is_set()
+            if enabled:
+                conn, _ = listener.accept()
+                conn.settimeout(2)
+                stream = conn.makefile("rb")
+                first = json.loads(stream.readline())
+                assert first["version"] == 1 and first["event"] == "dot.snapshot"
+                assert first["dot_id"] == "dot" and first["room_id"] == room
+                assert [m["text"] for m in first["messages"]] == ["N1A-MOCK-ROOM"], (
+                    first
+                )
+            # Separate the initial retry tick from the subscription snapshot.
+            send_ws(sockets[0], subscribed)
+            read(0.75)
+            live.set()
+            send_ws(
+                sockets[0],
+                {
+                    "topic_id": topic,
+                    "payload": {
+                        "type": "calpico-message-add",
+                        "payload": {"room_id": room, "message": m3},
+                    },
+                },
+            )
+            read(4)
+            assert any(q.get("after") == ["m1"] for q in history), history
+            screen = " ".join(s.display)
+            assert screen.index("MISSED-2") < screen.index("DELIVERED-3")
+            if enabled:
+                while True:
+                    event = json.loads(stream.readline())
+                    assert event["generation"] == first["generation"]
+                    messages = event["messages"]
+                    if len(messages) >= 3:
+                        break
+                assert [m["id"] for m in messages] == ["m1", "m2", "m3"], event
+                assert [m["text"] for m in messages] == [
+                    "N1A-MOCK-ROOM",
+                    "MISSED-2",
+                    "DELIVERED-3",
+                ]
+                assert all(m["author"] == "dot" for m in messages)
+            # The second handshake has no recovered offsets. Let the TUI reconcile.
+            sockets[0].shutdown(socket.SHUT_RDWR)
+            read(8)
+            assert len(sockets) == 2 and "RECONNECT-4" in " ".join(s.display)
+            if enabled:
+                with conn, stream:
+                    while True:
+                        event = json.loads(stream.readline())
+                        if len(event["messages"]) >= 4:
+                            break
+                    assert [m["id"] for m in event["messages"]] == [
+                        "m1",
+                        "m2",
+                        "m3",
+                        "m4",
+                    ]
+                    print(
+                        "dot.snapshot verified after missing update and reconnect",
+                        flush=True,
+                    )
             dotchildren = procs(p.pid)
             p.send("/agents")
             read(0.65)
@@ -299,22 +428,37 @@ screen_reader_detection_done = true
                 p.sendcontrol("c")
                 time.sleep(0.5)
             p.close(force=True)
-        stats = (out, appchildren, dotchildren, agentchildren, calls.copy())
+        assert not select.select([listener], [], [], 0)[0]
+        # Plugin polling and account refresh counts vary with wall-clock timing.
+        dot_calls = {
+            k: v
+            for k, v in calls.items()
+            if k[1].startswith(("/messaging/", "/tbo", "/celsius/", "/socket"))
+        }
+        stats = (
+            out,
+            appchildren,
+            dotchildren,
+            agentchildren,
+            dot_calls,
+            history.copy(),
+        )
         print("CLI, app-server, /dot and /agents:", stats, flush=True)
-        assert calls["GET", "/socket"] == 1 and calls["POST", prefix + "/messages"] == 0
+        assert calls["GET", "/socket"] == 2 and calls["POST", prefix + "/messages"] == 0
         assert "dot-native" not in appchildren + dotchildren + agentchildren
         return stats
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or not __debug__:
-        sys.exit("Usage: python3 dot_native_compare.py BASELINE CANDIDATE")
+        sys.exit("Usage: python3 dot_hook_compare.py BASELINE CANDIDATE")
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server:
         base = "http://127.0.0.1:" + str(server.server_port)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             baseline, candidate = (run(str(Path(e).resolve())) for e in sys.argv[1:])
-            assert baseline == candidate
+            observed = run(str(Path(sys.argv[2]).resolve()), enabled=True)
+            assert baseline == candidate == observed
             print("MATCH")
         finally:
             server.shutdown()

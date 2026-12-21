@@ -3,8 +3,6 @@
 mod daemon_compatibility;
 #[cfg(unix)]
 mod directory_trust;
-mod dot_native;
-mod dot_native_room;
 #[cfg(unix)]
 mod focus_palette;
 #[cfg(unix)]

@@ -1,6 +1,5 @@
 //! Serialize room history reads. Socket checkpoints and unfinished reads survive parking together.
 use super::*;
-use crate::dot::live::AddedMessage;
 use crate::dot::live::Batch;
 use crate::dot::live::Offsets;
 use crate::dot::live::Update;
@@ -81,20 +80,15 @@ impl RoomSync {
         self.targets.insert(id);
     }
 
-    pub(super) fn pending_announcements(&mut self) -> bool {
-        self.announced
-            .retain(|_, (_, received)| received.elapsed() < ANNOUNCEMENT_TTL);
-        !self.announced.is_empty()
-    }
-
     pub(super) fn retry(&mut self) {
         self.retry = false;
         self.targeted_reads = 0;
         self.targets.extend(self.deferred.drain());
-        let pending = self.pending_announcements();
+        self.announced
+            .retain(|_, (_, received)| received.elapsed() < ANNOUNCEMENT_TTL);
         // Both the incremental read and its fallback snapshot can lag a push.
         self.snapshot |= !self.subscribed
-            || pending
+            || !self.announced.is_empty()
             || self
                 .last_snapshot
                 .is_some_and(|last| last.elapsed() >= CONNECTED_REFRESH_INTERVAL);
@@ -135,36 +129,7 @@ impl RoomSync {
     }
 }
 
-pub(super) enum LiveAdd {
-    Merge(Box<Message>),
-    Replay,
-    Read,
-}
-
 impl Room {
-    /// Both readers must keep a partial add until history catches up with the socket.
-    pub(super) fn classify_add(&mut self, message: AddedMessage) -> LiveAdd {
-        let existing = self.messages.iter().find(|old| old.id == message.id);
-        if self.history == HistoryState::Presented
-            && let Some(body) = message.body
-            && body.is_participant_message(&self.viewer, &self.member)
-        {
-            // A replay must not undo a reaction or edit with the same version.
-            return if existing.is_none_or(|old| old.updated_at < body.updated_at) {
-                LiveAdd::Merge(body)
-            } else {
-                LiveAdd::Replay
-            };
-        }
-        if existing.is_none() {
-            self.sync
-                .announced
-                .entry(message.id)
-                .or_insert((message.created_at, Instant::now()));
-        }
-        LiveAdd::Read
-    }
-
     // A review at the end of the opened page may not have a label yet. Only reviews
     // already present at this interaction can become read when the lookup finishes.
     pub(super) fn observe_tail(&mut self) {
@@ -501,14 +466,24 @@ impl App {
                         room.sync
                             .typing
                             .message(&message, &room.viewer, &room.member);
-                        let add = room.classify_add(message);
-                        if !matches!(add, LiveAdd::Read) {
+                        let existing = room.messages.iter().find(|old| old.id == message.id);
+                        if room.history == HistoryState::Presented
+                            && let Some(body) = message.body
+                            && body.is_participant_message(&room.viewer, &room.member)
+                        {
                             // Even an already acknowledged echo can follow a missed message.
                             room.sync.live_since_read = true;
-                            if let LiveAdd::Merge(body) = add {
+                            // A replayed add must not undo a reaction or edit with the same version.
+                            if existing.is_none_or(|old| old.updated_at < body.updated_at) {
                                 messages.push(*body);
                             }
                             continue;
+                        }
+                        if existing.is_none() {
+                            room.sync
+                                .announced
+                                .entry(message.id)
+                                .or_insert((message.created_at, Instant::now()));
                         }
                     }
                     room.sync.tail = true;
