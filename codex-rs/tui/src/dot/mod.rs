@@ -60,10 +60,10 @@ pub(crate) struct RetryDraft {
 #[cfg(unix)]
 pub(crate) struct HookSend {
     pub room: String,
+    pub reply_to: Option<String>,
     pub generation: Uuid,
     pub text: String,
     pub accepted: tokio::sync::oneshot::Sender<Result<Uuid, &'static str>>,
-    pub confirmed: tokio::sync::oneshot::Sender<String>,
 }
 
 /// Events never include room contents or credentials in diagnostics.

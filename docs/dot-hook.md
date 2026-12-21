@@ -1,4 +1,4 @@
-# Dot TUI Hook · H3a-2
+# Dot TUI Hook · H3a-3 精简版
 
 2026-12-21，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
 
@@ -8,7 +8,7 @@
 
 同文件的 `park_dot` 与 [account.rs](../codex-rs/tui/src/app/dots/account.rs) 的关闭、功能停用和登录状态重置通知 Hook，覆盖不经过上述事件尾部的切换。官方 TUI 决定已读、心跳、后台处理和预览。H2 通道只输出。H3a-1 在既有 Hook 内增加[只读控制通道](../codex-rs/tui/src/app/dots/hook_control.rs)，复用前台展示及失活通知，未增加官方挂点。
 
-H3a-2 在 [Dot 事件枚举](../codex-rs/tui/src/dot/mod.rs) 增加 Unix 专用的 `HookSend`，调试输出仅有事件名。[控制端](../codex-rs/tui/src/app/dots/hook_send.rs) 通过 TUI 的事件发送器提交，`App::handle_dot` 在官方事件循环中派发。沿用手动 `Event::Send` 的 [App::send_dot_message](../codex-rs/tui/src/app/dots/sending.rs) 及其登录核对、发送队列和恢复。没有改动发送器、网络通信、同步决策、终端绘制、Cargo 或 App Server。
+[控制通道](../codex-rs/tui/src/app/dots/hook_control.rs) 将文字和可选引用转换成 Unix 专用的 [HookSend](../codex-rs/tui/src/dot/mod.rs)。TUI 在派发时核对前台和手动草稿。外部引用走官方 `Room::can_send_reply`，避免无效目标进入重试草稿。[App::send_dot_message](../codex-rs/tui/src/app/dots/sending.rs) 同步入队，Hook 只取本次追加的队列项 ID。登录、发送、确认和恢复均由官方代码处理。
 
 ## 启用
 
@@ -17,10 +17,10 @@ H3a-2 在 [Dot 事件枚举](../codex-rs/tui/src/dot/mod.rs) 增加 Unix 专用�
 | 变量 | 首次连接时机 | 用途 |
 | --- | --- | --- |
 | `CODEX_DOT_HOOK_SOCKET` | 首次展示前台房间 | H2 事件 v2，只写 |
-| `CODEX_DOT_CONTROL_SOCKET` | TUI 构造 Dot 状态时，允许在开房前握手 | 控制 v1，默认只读 |
-| `CODEX_DOT_ALLOW_SEND=1` | 与控制通道同时生效 | 允许当前控制端向已展示的前台房间发送纯文字 |
+| `CODEX_DOT_CONTROL_SOCKET` | TUI 构造 Dot 状态时，允许在开房前握手 | 控制 v2，默认只读 |
+| `CODEX_DOT_ALLOW_SEND=1` | 与控制通道同时生效 | 允许当前控制端向已展示的前台房间发送文字或引用回复 |
 
-每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3a2` 是直接编译的实验 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
+每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3a3-v2` 是直接编译的实验 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
 
 ```sh
 root=/Volumes/WorkSSD/projects/codex/runtime
@@ -28,44 +28,30 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
   CODEX_DOT_HOOK_SOCKET="$root/hook/events.sock" \
   CODEX_DOT_CONTROL_SOCKET="$root/hook/control.sock" \
   CODEX_DOT_ALLOW_SEND=0 \
-  "$root/bin/codex-dot-hook-h3a2" --no-daemon --enable tui_dots
+  "$root/bin/codex-dot-hook-h3a3-v2" --no-daemon --enable tui_dots
 ```
 
-示例保持只读。需要发送时，单次启动改用 `CODEX_DOT_ALLOW_SEND=1`。取消该变量并重启即可恢复只读，也可以使用 `runtime/bin/codex-dot-hook-h3a1`。仅回退控制能力时去掉控制变量再重启，或使用 `runtime/bin/codex-dot-hook-h2`。H1 接收端仍使用 `runtime/bin/codex-dot-hook`。完全回退时退出实验 TUI，去掉三个 Hook 变量，按原方式使用 `runtime/bin/codex-dot` 或系统 CLI。保留基线 `codex-dev`。旧 `dot-native` 已停止，历史实现可查 `acbdfd0`。
+去掉发送变量并重启可恢复只读，去掉控制变量可仅保留 H2。完全回退时退出实验版，使用原有 `codex-dot` 或系统 CLI。旧版控制端需搭配其 v1 构建。
 
-## 控制 v1
+## 控制 v2
 
-请求与响应均为 UTF-8 JSONL。每个请求使用非空字符串 `id`，按连接内读取顺序逐条应答。下例按请求、响应交替排列。第三次请求前用户已通过 TUI 打开房间。
+控制协议 v2 使用 UTF-8 JSONL。每条请求只回一行。握手拒绝 v1，旧客户端不会误等第二条发送响应。事件协议仍为 H2 v2。两条连接之间没有顺序保证。
 
 ```jsonl
-{"id":"1","method":"initialize","version":1}
-{"id":"1","result":{"version":1,"capabilities":["room.current"]}}
+{"id":"1","method":"initialize","version":2}
+{"id":"1","result":{"version":2,"capabilities":["room.current","message.send","message.send.reply_to"]}}
 {"id":"2","method":"room.current"}
-{"id":"2","result":{"room":null}}
-{"id":"3","method":"room.current"}
-{"id":"3","result":{"room":{"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8"}}}
+{"id":"2","result":{"room":{"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8"}}}
+{"id":"3","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","text":"第一行\n第二行"}
+{"id":"3","result":{"request_id":"0ecb53b9-dfc5-49b1-aad9-be29d66dfe11"}}
+{"id":"4","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","text":"回复这一条","reply_to":"m7"}
+{"id":"4","result":{"request_id":"2aa69de5-a14e-443d-9fdd-65b0e35a2c1a"}}
 ```
 
-- 仅在 `open` / `resume` 时从已展示的房间取三个标识。启用发送后另持有事件发送器，控制任务没有官方客户端、登录凭据或历史消息。查询无远端请求。事件与查询分别传递，跨通道无到达顺序保证。
-- 停放、关闭当前房间、撤权或禁用后查询为空。旧房间迟到的关闭不影响新前台。短暂远端断线保留视图。官方重置登录会结束控制连接，后续账号需重新启动实验端。
-- 坏 JSON 和空白、缺失或非字符串 ID 分别返回 `invalid_json` 和 `invalid_id`，响应 ID 为空值。握手前查询返回 `not_initialized`。重复握手允许，错误版本返回 `unsupported_version` 且保留先前成功的握手。未启用的方法返回 `unknown_method`，包括只读模式下的发送。开房、切换和引用尚未开放。
-- 请求上限为含换行的 4096 字节。超限、EOF 或单次写响应超过 5 秒时结束控制连接，丢弃未完成的请求行。控制端中断不触发重连或关闭事件流。
-
-### 可选纯文字发送
-
-握手能力列表包含 `message.send` 后才能发送。把 `room.current` 取得的 `room_id` 和 `generation` 原样带回。以下是一次合成请求及两条响应。
-
-```jsonl
-{"id":"call-1","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","text":"第一行\n第二行"}
-{"id":"call-1","result":{"status":"accepted","attempt_id":"0ecb53b9-dfc5-49b1-aad9-be29d66dfe11"}}
-{"id":"call-1","result":{"status":"confirmed","attempt_id":"0ecb53b9-dfc5-49b1-aad9-be29d66dfe11","message_id":"m5"}}
-```
-
-- 只接受示例中的五个字段。正文须含非空白字符，保留换行、首尾空格和斜线命令字面量。使用普通文字消息，不走终端按键、输入框替换或命令解析。整行仍受 4096 字节限制。
-- 每个控制连接串行处理。应用事件实际执行时，重新检查房间、代次、展示状态、开关及草稿。拒绝时返回 `failed` 和 `reason`，包括 `invalid_params`、`stale_room`、`draft_conflict`、`busy` 或 `not_queued`。不改用户已有的输入、引用或重试草稿。
-- `accepted` 表示已进入官方队列，纯文字的尝试 ID 等于官方请求 ID。仅当该尝试退出待发队列，且官方已合并的本人消息含对应请求 ID 时返回 `confirmed`。HTTP 回包和实时本人回显谁先到都可以。控制结果逐行写出，不走 H2 快照合并。Dot 回信单独走事件通道，可能晚到、多条或无引用。
-- 等待接纳超过 5 秒、接纳后等待确认超过 60 秒、视图失活导致确认中断或官方未能核实投递时返回 `unknown`。接纳前失去结果时可能没有尝试 ID。断开后也可能已提交。不要自动补发，先在 TUI 核对。官方失败草稿恢复仍然生效。
-- 同一连接记住已接纳或结果未知的调用 ID，再次发送会返回 `duplicate_id`，不会重放结果。没有跨连接持久去重。每次发送使用新 ID，等终态后再发下一条。停放、换房不会撤销已进入官方队列的发送。
+- 默认只有 `room.current`。未开房、停放和关闭时返回 `room: null`。发送需单次设置 `CODEX_DOT_ALLOW_SEND=1`。原样带回前台房间和代次，引用可选，只传直接父消息 ID。每行含换行最多 4096 字节。超长或单次写入阻塞超过 5 秒结束该连接。
+- `id` 仅匹配请求与响应。重复使用会派发新命令。成功响应的 `request_id` 只表示已进入官方队列。调用方在同一房间和代次的 H2 快照中按 `author=self` 和 `request_id` 匹配本人回显，取消息 `id`。Dot 的 `reply_to` 可以指向该消息。非本人消息的 `request_id` 为 null。
+- 控制通道单独使用时只知道入队结果。Hook 不等待投递、不去重、不补发。断连、没有看到回显或结果不明时由调用方核对。投递失败和重试草稿沿用官方 TUI 行为。
+- 错误示例为 `{"id":"4","error":"stale_room"}`。换房、手动草稿冲突、无效目标或参数分别返回 `stale_room`、`draft_conflict`、`reply_unavailable`、`invalid_params`。未入队返回 `not_queued`，派发失联返回 `unavailable`。握手版本不符返回 `unsupported_version`，只读时发送返回 `unknown_method`。
 
 ## 输出 v2
 
@@ -74,7 +60,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 客户端单向写入 UTF-8 JSONL，每行一个事件。没有握手、RPC 输入、落盘队列或额外的网络监听。示例为合成数据。
 
 ```json
-{"version":2,"sequence":1,"event":"dot.snapshot","origin":{"source":"open"},"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","activity":null,"typing":null,"viewer_read_at":null,"dot_read_at":null,"messages":[{"id":"m1","author":"dot","created_at":"2026-01-01T09:00:00Z","updated_at":null,"text":"hello","reply_to":null,"reply_root":null,"files":[]}]}
+{"version":2,"sequence":1,"event":"dot.snapshot","origin":{"source":"open"},"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","activity":null,"typing":null,"viewer_read_at":null,"dot_read_at":null,"messages":[{"id":"m1","request_id":null,"author":"dot","created_at":"2026-01-01T09:00:00Z","updated_at":null,"text":"hello","reply_to":null,"reply_root":null,"files":[]}]}
 ```
 
 - `generation` 来自官方房间实例。首帧包含已载入历史，按房间和消息 ID 对照。每帧覆盖当前观察结果。不要按行追加到聊天历史，或用缺行判断删除。
@@ -128,7 +114,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 )
 ```
 
-[五组对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版全关、仅事件、仅控制和双开。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前事件通道尚未连接，控制通道可握手且房间为空，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。五组只读对照 `MATCH` 后，再用双通道和仅控制分别开启发送，各自验证两次 POST。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
+[七组对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版全关、仅事件、仅控制和双开。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前事件通道尚未连接，控制通道可握手且房间为空，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。五组只读对照 `MATCH` 后，再用双通道和仅控制分别开启发送，各自验证四次 POST，包含普通文字两次、嵌套回复一次和模拟错误确认一次。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
 
 ## H1 离线验收记录
 
@@ -177,7 +163,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 
 接收端退出后仅在旧帧仍存在时清空。补充开房时点、屏幕顺序和唯一性、逐帧代次、停放期间额外推送断言。临时注入错序、重复、跨代和停放期推送四个反例，均被拒绝。新构建 `runtime/bin/codex-dot-hook-h2` 的 UUID 为 `B7BAA5C2-EF18-338E-9FA7-EC2866C157BB`，与构建目标逐字节相同。Dot 专项 90/90、三组 PTY 对照 MATCH。完整套件和性能采样沿用前一次验收记录。
 
-## H3a-1 本机验收 · 2026-12-21
+## H3a-1 历史验收（控制 v1） · 2026-12-21
 
 基于 H2 `8183f76`。实验构建 `runtime/bin/codex-dot-hook-h3a1` 与 debug 目标逐字节相同，arm64 UUID 为 `C070F0E5-A22B-30FE-9727-18C0DE6CB0E9`。开发版链接器仍提示异常展开表较大。保留 H2 二进制。
 
@@ -188,7 +174,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 - 另两次临时 PTY 实验在首屏查询后关闭控制端，或把两个变量设为同一事件路径。两次均继续收到 H2 推送、补齐、重连、停放、恢复和关闭。两项不在默认五组脚本中。
 - 未使用真实账号或房间，未接入 Pi 或 Orca。此版仅支持握手与查询，文字发送留给 H3a-2。
 
-## H3a-2 本机验收 · 2026-12-21
+## H3a-2 历史验收（控制 v1） · 2026-12-21
 
 基于 H3a-1 `ad997ec`。实验二进制 `runtime/bin/codex-dot-hook-h3a2` 与 debug 目标逐字节相同，arm64 UUID 为 `FEFD9FE7-C38B-3F81-BE2B-9A4D9E20D11D`。H3a-1 二进制保留。开发版链接器仍提示异常展开表较大。
 
@@ -200,3 +186,28 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 - 另做临时手动发送对照。原版与同时启用事件、控制、发送的实验版都用终端输入一次 `MANUAL-TEST`，每组 1 次 POST，Dot 请求计数及分页参数一致。控制端查询仍正常，事件端将其标为本人。该对照和错误回执实验不包含在七组脚本中。
 - 初次试跑曾在等待确认时超时，另一次未出现首屏。脚本改为等界面标记、等确认期间持续读取 PTY，随后完整七组跑通。额外手动对照也遇到过首屏和补齐时序问题，最终仅将启动等待从 3 秒改为 5 秒，保留开房后的 3 秒窗口。脚本仍依赖终端及官方定时任务的调度，不把一次本机结果作为时延承诺。
 - 仅使用临时 Home、合成身份与回环模拟服务。未使用真实 Dot、Pi 或 Orca，未验证跨进程重复调用、引用及图片发送。
+
+## H3a-3 精简版 · 控制 v2 · 2026-12-21
+
+基于 `9cf19a8`，二进制 `runtime/bin/codex-dot-hook-h3a3-v2` 与本轮 debug 目标逐字节相同，arm64 UUID 为 `F12E0F06-56F4-3AC2-9BF2-98071E34E6B5`。早期 `codex-dot-hook-h3a3` 使用旧的双响应约定。
+
+- 删除独立的 `hook_send.rs`、待确认表、控制端去重、发送超时和历史扫描。复用官方发送队列。两个 socket 共用 JSONL 写入。相对 H3a-2 未增加官方挂点。仅变更已有 Hook 的停放通知和 Unix 事件参数。
+- Dot 专项 96/96，完整 TUI 7262 通过、10 跳过。两次连续发送在官方队列同时保留时，分别取到各自的请求 ID。另验停放后拒绝派发、引用无效时不写重试草稿、消息格式错误和本人 ID 投影。Rust 格式、Cargo 工作区清单、Ruff 及文档示例检查通过。开发版链接器仍提示异常展开表较大。
+- 离线对照使用合成登录、独立临时目录和回环服务。真实主房间另见下节。
+- 首次七组 PTY 对照在第五组提交 `/dot` 后没有看到首屏，未观察到开房请求，原因未确定。同一构建和脚本完整重跑通过，未调整断言。五组只读 `MATCH`，每组消息读取 8 次、WebSocket 连接 2 次、提交 0 次。
+- 双通道和仅控制写入组各读取消息 10 次、连接 2 次、提交 4 次。复用调用 ID 的两次普通文字得到不同请求 ID。第二次暂缓 HTTP 响应时仍可查询。另两次引用 m7，核对嵌套回复和错误回包后的草稿恢复。双通道组核实 m5、m6、m8 及迟到的 m9 均能按官方请求 ID 关联，m7 为独立 Dot 来信。
+
+## H3a-3 真实主房间 · 2026-12-21
+
+使用上节 v2 构建、WorkSSD 既有 `runtime/home` 与 `runtime/cache`、`--no-daemon` 和两个临时 Unix socket。该目录与系统 Codex 分开，与本机原版对照共用，按次启动。两次均核对开房前查询为空、首帧与控制端的房间和代次相符。第一次仅探测，2.604 秒收到首帧，未发送。第二次首帧 2.998 秒。主房间保留两条本人消息与两条 Dot 回信。
+
+以下为单次实测，从控制端提交开始计时，单位为秒。读位置取 `dot_read_at` 首次变化，输入取首个非空 `typing`。
+
+| 操作 | 入队响应 | 本人回显 | 读位置变化 | 输入 | Dot 回信 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 普通文字 | 0.002 | 1.314 | 1.994 | 3.524 | 7.438 |
+| 引用第一条 Dot 回信 | 0.004 | 1.381 | 1.572 | 2.849 | 3.461 |
+
+- 两个不同的官方 `request_id` 均精确匹配本人正文及引用目标。本人回显均未进入 `push_ids`。Dot 两次原样回复唯一标记，均在实时推送中识别。最终快照中四个消息 ID 各出现一次。
+- 首条 Dot 回信没有引用本人消息。第二次发送的直接父和根均为首条 Dot 回信，第二条 Dot 回信直接引用第二次提交。测试按唯一标记核对，普通对话缺少显式引用时，调用方不能仅按时间推定归属。
+- 发送前已连续观察到 `working`，等待 50 秒后仍为该状态，未见输入提示。两次收发均正常。停放后收到 `dot.inactive`，房间查询为空。发送测试进程退出码 0，临时 socket 已清理。没有实测图片、Pi 或多客户端并发。

@@ -1,180 +1,116 @@
-//! Local, sequential control protocol. Sending needs a separate opt-in.
-#[path = "hook_send.rs"]
-mod send;
+//! Translate one control line to a TUI action. Delivery stays with the TUI.
+use crate::app::App;
+use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
+use crate::app_server_session::AppServerSession;
+use crate::dot::Event;
+use crate::dot::HookSend;
 use crate::dot::transport::Profile;
+use crate::dot::transport::ReplyTo;
+use crate::tui::Tui;
 use serde_json::Value;
 use serde_json::json;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Once;
-use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 const MAX_LINE: u64 = 4096;
 
-#[derive(Clone, serde::Serialize)]
+#[derive(serde::Serialize)]
 struct Current {
     dot_id: String,
     room_id: String,
     generation: Uuid,
     #[serde(skip)]
-    dispatch: Option<AppEventSender>,
+    dispatch: AppEventSender,
 }
 
-struct Connection {
-    pending: Option<send::Pending>,
-    allow_send: bool,
+pub(super) struct Control {
     room: watch::Sender<Option<Current>>,
     _task: AbortOnDropHandle<()>,
 }
 
-pub(super) struct Control(Option<Connection>);
-
-impl Default for Control {
-    fn default() -> Self {
-        let Some(path) = std::env::var_os("CODEX_DOT_CONTROL_SOCKET").map(PathBuf::from) else {
-            return Self::off();
-        };
+impl Control {
+    pub(super) fn start() -> Option<Self> {
+        let path = PathBuf::from(std::env::var_os("CODEX_DOT_CONTROL_SOCKET")?);
         if !path.is_absolute()
             || std::env::var_os("CODEX_DOT_HOOK_SOCKET").as_deref() == Some(path.as_os_str())
         {
-            return Self::off();
+            return None;
         }
-        // Resetting the account constructs another default Dot state. Never
-        // reconnect a later identity to the original controller.
+        // A new account constructs a new default State. Don't reconnect it.
         static START: Once = Once::new();
-        let mut control = Self::off();
+        let mut control = None;
         START.call_once(|| {
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                return;
-            };
-            let allow_send = std::env::var_os("CODEX_DOT_ALLOW_SEND").is_some_and(|v| v == "1");
-            let (room, rx) = watch::channel(None);
-            let task = runtime.spawn(async move {
-                if let Ok(stream) = UnixStream::connect(path).await {
-                    let _ = serve(stream, rx, allow_send).await;
-                }
-            });
-            control = Self(Some(Connection {
-                pending: None,
-                allow_send,
-                room,
-                _task: AbortOnDropHandle::new(task),
-            }));
+            let send = std::env::var_os("CODEX_DOT_ALLOW_SEND").is_some_and(|v| v == "1");
+            control = Some(Self::connect(UnixStream::connect(path), send));
         });
         control
     }
-}
 
-impl Control {
-    pub(super) fn off() -> Self {
-        Self(None)
+    fn connect(
+        stream: impl Future<Output = io::Result<UnixStream>> + Send + 'static,
+        send: bool,
+    ) -> Self {
+        let (room, rx) = watch::channel(None);
+        let task = tokio::spawn(async move {
+            if let Ok(stream) = stream.await {
+                let _ = serve(stream, rx, send).await;
+            }
+        });
+        Self {
+            room,
+            _task: AbortOnDropHandle::new(task),
+        }
     }
 
     pub(super) fn present(&self, profile: &Profile, generation: Uuid, tx: &AppEventSender) {
-        if let Some(conn) = &self.0 {
-            let _ = conn.room.send(Some(Current {
-                dot_id: profile.id.clone(),
-                room_id: profile.messaging_room_id.clone(),
-                generation,
-                dispatch: conn.allow_send.then(|| tx.clone()),
-            }));
-        }
+        let _ = self.room.send(Some(Current {
+            dot_id: profile.id.clone(),
+            room_id: profile.messaging_room_id.clone(),
+            generation,
+            dispatch: tx.clone(),
+        }));
     }
 
-    pub(super) fn clear(&mut self, generation: Option<Uuid>) {
-        let Some(conn) = &mut self.0 else { return };
-        if conn.room.send_if_modified(|current| {
-            if current
+    pub(super) fn clear(&self, generation: Option<Uuid>) {
+        if generation.is_none_or(|g| {
+            self.room
+                .borrow()
                 .as_ref()
-                .is_some_and(|r| generation.is_none_or(|g| g == r.generation))
-            {
-                *current = None;
-                return true;
-            }
-            false
+                .is_some_and(|r| r.generation == g)
         }) {
-            conn.pending = None;
+            let _ = self.room.send(None);
         }
     }
-}
 
-struct Session {
-    ready: bool,
-    allow_send: bool,
-    sent: std::collections::HashSet<String>,
-}
-
-impl Session {
-    async fn reply(
-        &mut self,
-        line: &[u8],
-        room: &watch::Receiver<Option<Current>>,
-        write: &mut tokio::net::unix::OwnedWriteHalf,
-    ) -> io::Result<Value> {
-        let Ok(req) = serde_json::from_slice::<Value>(line) else {
-            return Ok(json!({"id":null,"error":"invalid_json"}));
-        };
-        let Some(id) = req["id"].as_str().filter(|s| !s.trim().is_empty()) else {
-            return Ok(json!({"id":null,"error":"invalid_id"}));
-        };
-        Ok(match req["method"].as_str() {
-            Some("initialize") if req["version"] == 1 => {
-                self.ready = true;
-                let mut capabilities = vec!["room.current"];
-                if self.allow_send {
-                    capabilities.push("message.send");
-                }
-                json!({"id":id,"result":{"version":1,"capabilities":capabilities}})
-            }
-            Some("initialize") => json!({"id":id,"error":"unsupported_version"}),
-            Some("room.current") if self.ready => {
-                let current = room.borrow().clone();
-                json!({"id":id,"result":{"room":current}})
-            }
-            Some("room.current") => json!({"id":id,"error":"not_initialized"}),
-            Some("message.send") if self.allow_send => {
-                if !self.ready {
-                    json!({"id":id,"error":"not_initialized"})
-                } else {
-                    let current = room.borrow().clone();
-                    return send::request(id, &req, current, &mut self.sent, write).await;
-                }
-            }
-            _ => json!({"id":id,"error":"unknown_method"}),
-        })
+    #[cfg(test)]
+    pub(super) fn pair(send: bool) -> io::Result<(Option<Self>, UnixStream)> {
+        let (client, peer) = UnixStream::pair()?;
+        Ok((
+            Some(Self::connect(std::future::ready(Ok(client)), send)),
+            peer,
+        ))
     }
-}
-
-async fn respond(write: &mut tokio::net::unix::OwnedWriteHalf, response: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(response)?;
-    bytes.push(b'\n');
-    tokio::time::timeout(Duration::from_secs(5), write.write_all(&bytes))
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 async fn serve(
     stream: UnixStream,
     room: watch::Receiver<Option<Current>>,
-    allow_send: bool,
+    send: bool,
 ) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
-    let mut session = Session {
-        ready: false,
-        allow_send,
-        sent: Default::default(),
-    };
+    let mut ready = false;
     loop {
         line.clear();
         (&mut reader)
@@ -182,31 +118,150 @@ async fn serve(
             .read_until(b'\n', &mut line)
             .await?;
         if !line.ends_with(b"\n") {
-            // EOF or an oversized frame. Never interpret a suffix as a new request.
             return Ok(());
         }
-        let response = session.reply(&line, &room, &mut write).await?;
-        respond(&mut write, &response).await?;
+        let response = match serde_json::from_slice::<Value>(&line) {
+            Err(_) => json!({"id":null,"error":"invalid_json"}),
+            Ok(req) if req["id"].as_str().is_none_or(|s| s.trim().is_empty()) => {
+                json!({"id":null,"error":"invalid_id"})
+            }
+            Ok(req) => {
+                let id = &req["id"];
+                match req["method"].as_str() {
+                    Some("initialize") if req["version"] == 2 => {
+                        ready = true;
+                        let mut capabilities = vec!["room.current"];
+                        if send {
+                            capabilities.extend(["message.send", "message.send.reply_to"]);
+                        }
+                        json!({"id":id,"result":{"version":2,"capabilities":capabilities}})
+                    }
+                    Some("initialize") => json!({"id":id,"error":"unsupported_version"}),
+                    _ if !ready => json!({"id":id,"error":"not_initialized"}),
+                    Some("room.current") => json!({"id":id,"result":{"room":*room.borrow()}}),
+                    Some("message.send") if send => match dispatch(&req, &room).await {
+                        Ok(request) => json!({"id":id,"result":{"request_id":request}}),
+                        Err(reason) => json!({"id":id,"error":reason}),
+                    },
+                    _ => json!({"id":id,"error":"unknown_method"}),
+                }
+            }
+        };
+        super::write_line(&mut write, &response).await?;
     }
 }
 
-#[cfg(test)]
-impl Control {
-    pub(super) fn pair(allow_send: bool) -> io::Result<(Self, UnixStream)> {
-        let (client, peer) = UnixStream::pair()?;
-        let (room, rx) = watch::channel(None);
-        let task = tokio::spawn(async move {
-            let _ = serve(client, rx, allow_send).await;
-        });
-        Ok((
-            Self(Some(Connection {
-                pending: None,
-                allow_send,
-                room,
-                _task: AbortOnDropHandle::new(task),
-            })),
-            peer,
-        ))
+async fn dispatch(
+    req: &Value,
+    room: &watch::Receiver<Option<Current>>,
+) -> Result<Uuid, &'static str> {
+    let (Some(key), Some(generation), Some(text)) = (
+        req["room_id"].as_str(),
+        req["generation"].as_str().and_then(|s| s.parse().ok()),
+        req["text"].as_str().filter(|s| !s.trim().is_empty()),
+    ) else {
+        return Err("invalid_params");
+    };
+    // Do not silently turn an invalid quote or an attachment into plain text.
+    let reply_to = match req.get("reply_to") {
+        None => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+        _ => return Err("invalid_params"),
+    };
+    if req.as_object().is_some_and(|obj| {
+        obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "id" | "method" | "room_id" | "generation" | "text" | "reply_to"
+            )
+        })
+    }) {
+        return Err("invalid_params");
+    }
+    let (accepted, queued) = oneshot::channel();
+    room.borrow()
+        .as_ref()
+        .ok_or("stale_room")?
+        .dispatch
+        .send(AppEvent::Dot(Event::HookSend(HookSend {
+            room: key.to_owned(),
+            generation,
+            text: text.to_owned(),
+            reply_to,
+            accepted,
+        })));
+    queued.await.map_err(|_| "unavailable")?
+}
+
+impl HookSend {
+    pub(in crate::app::dots) fn submit(
+        self,
+        app: &mut App,
+        tui: &mut Tui,
+        server: &AppServerSession,
+    ) -> bool {
+        let result = self.enqueue(app, tui, server);
+        let queued = result.is_ok();
+        let _ = self.accepted.send(result);
+        queued
+    }
+
+    fn enqueue(
+        &self,
+        app: &mut App,
+        tui: &mut Tui,
+        server: &AppServerSession,
+    ) -> Result<Uuid, &'static str> {
+        let dots = &app.threads.dots;
+        let room = dots.room.as_ref().ok_or("stale_room")?;
+        // The official queue also accepts parked rooms. Bind only at dispatch.
+        let control = dots.hook.control.as_ref().ok_or("stale_room")?;
+        if room.generation != self.generation
+            || app.chat_widget.opening_dot.is_some()
+            || !control
+                .room
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.generation == self.generation && r.room_id == self.room)
+        {
+            return Err("stale_room");
+        }
+        if !app.chat_widget.composer_is_empty() || app.chat_widget.dot_reply.is_some() {
+            return Err("draft_conflict");
+        }
+        let reply = if let Some(id) = &self.reply_to {
+            // Passing an invalid external ID into send_dot_message installs a retry draft.
+            let parent = room
+                .messages
+                .iter()
+                .find(|m| m.id == *id && room.can_send_reply(m))
+                .ok_or("reply_unavailable")?;
+            Some(ReplyTo {
+                message_id: parent.id.clone(),
+                composer_author: Some(room.profile.display_name.clone()),
+                composer_root: None,
+                message: None,
+            })
+        } else {
+            None
+        };
+        // TUI dispatch is synchronous. Only the newly appended entry belongs to this call.
+        let index = room.pending_sends.len();
+        app.send_dot_message(
+            tui,
+            server,
+            self.room.clone(),
+            self.text.clone().into(),
+            reply,
+            None,
+        );
+        app.threads
+            .dots
+            .room
+            .as_ref()
+            .and_then(|r| r.pending_sends.get(index))
+            .map(|p| p.attempt)
+            .ok_or("not_queued")
     }
 }
 
@@ -214,6 +269,7 @@ impl Control {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn sequential_protocol_handles_fragments_errors_and_rehandshake() -> io::Result<()> {
@@ -221,9 +277,9 @@ mod tests {
         peer.write_all(b"{bad}\n\xff\n{}\n{\"id\":\"one\",").await?;
         peer.write_all(
             br#""method":"room.current"}
-{"id":"two","method":"initialize","version":2}
-{"id":"three","method":"initialize","version":1}
-{"id":"four","method":"initialize","version":1}
+{"id":"two","method":"initialize","version":9}
+{"id":"three","method":"initialize","version":2}
+{"id":"four","method":"initialize","version":2}
 {"id":"five","method":"initialize","version":0}
 {"id":"six","method":"send","text":"never echo"}
 {"id":"seven","method":"room.current"}
@@ -246,7 +302,7 @@ mod tests {
         assert_eq!(replies[4]["error"], "unsupported_version");
         assert_eq!(
             replies[5]["result"],
-            json!({"version":1,"capabilities":["room.current"]})
+            json!({"version":2,"capabilities":["room.current"]})
         );
         assert_eq!(replies[6]["result"], replies[5]["result"]);
         assert_eq!(replies[7]["error"], "unsupported_version");

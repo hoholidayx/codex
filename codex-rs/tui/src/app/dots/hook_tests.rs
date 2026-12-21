@@ -30,7 +30,7 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
         ("4", "dot-member"),
     ] {
         room.messages.push(Arc::new(serde_json::from_value(json!({
-            "id": id, "account_user_id": sender, "role":"user",
+            "id": id, "account_user_id": sender, "role":"user", "request_id":"test",
             "created_at": "2026-12-01T00:00:00Z",
             "content":{"text":"line 1\n行 2", "attachments":[
                 {"type":"file","file_id":"file-1","file":{"name":"a.png","mime_type":"image/png","url":"private"}}
@@ -41,6 +41,8 @@ async fn only_presented_foreground_participant_messages_are_exported() -> color_
     let event = rx.borrow_and_update().as_ref().unwrap().event();
     assert_eq!(event["messages"].as_array().unwrap().len(), 2);
     assert_eq!(event["messages"][0]["author"], "self");
+    assert_eq!(event["messages"][0]["request_id"], "test");
+    assert_eq!(event["messages"][1]["request_id"], Value::Null);
     assert_eq!(event["messages"][1]["author"], "dot");
     assert_eq!(
         event["messages"][1]["files"],
@@ -170,7 +172,7 @@ async fn attach(
     use tokio::io::AsyncBufReadExt;
     let (control, mut peer) = control::Control::pair(false)?;
     dots.hook.control = control;
-    peer.write_all(b"{\"id\":\"i\",\"method\":\"initialize\",\"version\":1}\n")
+    peer.write_all(b"{\"id\":\"i\",\"method\":\"initialize\",\"version\":2}\n")
         .await?;
     let mut lines = tokio::io::BufReader::new(peer).lines();
     assert!(lines.next_line().await?.unwrap().contains("room.current"));
@@ -380,7 +382,7 @@ async fn dispatch_rechecks_the_view_after_an_external_send_was_queued() -> color
         .get_mut()
         .get_mut()
         .write_all(
-            format!("{{\"id\":\"init\",\"method\":\"initialize\",\"version\":1}}\n{send}\n")
+            format!("{{\"id\":\"init\",\"method\":\"initialize\",\"version\":2}}\n{send}\n")
                 .as_bytes(),
         )
         .await?;
@@ -392,72 +394,92 @@ async fn dispatch_rechecks_the_view_after_an_external_send_was_queued() -> color
     app.park_dot();
     Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
     let response: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
-    assert_eq!(
-        response,
-        json!({"id":"call","result":{"status":"failed","reason":"stale_room"}})
-    );
+    assert_eq!(response, json!({"id":"call","error":"stale_room"}));
     let room = app.threads.dots.room.as_ref().unwrap();
     assert!(room.pending_sends.is_empty() && room.retries.is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn send_rejects_partial_payloads_and_does_not_replay_unknown_delivery()
--> color_eyre::Result<()> {
-    use crate::app_event::AppEvent;
-    use crate::app_event_sender::AppEventSender;
-    use std::time::Duration;
+async fn rejects_malformed_quotes_and_attachments_before_dispatch() -> color_eyre::Result<()> {
     use tokio::io::AsyncBufReadExt;
-    use tokio::time::timeout;
-
-    let (control, mut peer) = control::Control::pair(true)?;
-    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let generation = Uuid::new_v4();
-    let profile = crate::dot::transport::Profile {
-        id: "dot".into(),
-        display_name: "Dot".into(),
-        messaging_room_id: "room".into(),
-    };
-    control.present(&profile, generation, &AppEventSender::new(tx));
-    let send = json!({"id":"call","method":"message.send","room_id":"room","generation":generation,"text":"literal"});
-    let mut extra = send.clone();
-    extra["reply_to"] = json!("m1");
-    let mut blank = send.clone();
-    blank["text"] = json!("  \n");
-    let mut stale = send.clone();
-    stale["generation"] = json!(Uuid::new_v4());
-    let init = json!({"id":"hello","method":"initialize","version":1});
-    peer.write_all(
-        format!("{send}\n{init}\n{extra}\n{blank}\n{stale}\n{send}\n{send}\n").as_bytes(),
-    )
-    .await?;
+    let (_control, mut peer) = control::Control::pair(true)?;
+    peer.write_all(b"{\"id\":\"init\",\"method\":\"initialize\",\"version\":2}\n")
+        .await?;
     let mut lines = tokio::io::BufReader::new(peer).lines();
-    let Some(AppEvent::Dot(Event::HookSend(command))) =
-        timeout(Duration::from_secs(2), events.recv()).await?
-    else {
-        panic!("no dispatch");
-    };
-    assert_eq!(command.text, "literal");
-    let attempt = Uuid::new_v4();
-    command.accepted.send(Ok(attempt)).unwrap();
-    drop(command.confirmed);
-    for expected in [
-        json!({"id":"call","error":"not_initialized"}),
-        json!({"id":"hello","result":{"version":1,"capabilities":["room.current","message.send"]}}),
-        json!({"id":"call","result":{"status":"failed","reason":"invalid_params"}}),
-        json!({"id":"call","result":{"status":"failed","reason":"invalid_params"}}),
-        json!({"id":"call","result":{"status":"failed","reason":"stale_room"}}),
-        json!({"id":"call","result":{"status":"accepted","attempt_id":attempt}}),
-        json!({"id":"call","result":{"status":"unknown","attempt_id":attempt}}),
-        json!({"id":"call","error":"duplicate_id"}),
+    assert!(
+        lines
+            .next_line()
+            .await?
+            .unwrap()
+            .contains("message.send.reply_to")
+    );
+    for (field, value) in [
+        ("text", json!(" \n")),
+        ("reply_to", Value::Null),
+        ("reply_to", json!(" ")),
+        ("reply_to", json!(7)),
+        ("reply_to", json!({"message_id":"m"})),
+        ("attachments", json!(["file"])),
     ] {
-        let actual: Value = serde_json::from_str(
-            &timeout(Duration::from_secs(2), lines.next_line())
-                .await??
-                .unwrap(),
-        )?;
-        assert_eq!(actual, expected);
+        let mut req = json!({"id":"q","method":"message.send","room_id":"room","generation":Uuid::new_v4(),"text":"hi"});
+        req[field] = value;
+        lines
+            .get_mut()
+            .get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await?;
+        let result: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+        assert_eq!(result, json!({"id":"q","error":"invalid_params"}));
     }
-    assert!(events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_dispatch_returns_only_its_own_queue_id() -> color_eyre::Result<()> {
+    let mut app = make_test_app().await;
+    let (mut server, client) = connect_fixture_dot(&mut app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    install_fixture_dot(&mut app, &mut tui, client);
+    let (control, _peer) = control::Control::pair(true)?;
+    let dots = &mut app.threads.dots;
+    dots.hook.control = control;
+    let room = dots.room.as_mut().unwrap();
+    let generation = room.generation;
+    room.messages.push(Arc::new(serde_json::from_value(row(
+        "parent",
+        "dot-member",
+    ))?));
+    dots.observe(Some("room"), Source::Open, &app.app_event_tx);
+    for target in [None, Some("parent"), Some("missing")] {
+        let (accepted, queued) = tokio::sync::oneshot::channel();
+        let event = Event::HookSend(crate::dot::HookSend {
+            room: "room".into(),
+            generation,
+            text: "identical".into(),
+            reply_to: target.map(String::from),
+            accepted,
+        });
+        Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
+        let room = app.threads.dots.room.as_ref().unwrap();
+        if target == Some("missing") {
+            assert_eq!(queued.await?, Err("reply_unavailable"));
+            assert!(room.retries.is_empty() && app.chat_widget.composer_is_empty());
+        } else {
+            let pending = room.pending_sends.last().unwrap();
+            assert_eq!(queued.await?, Ok(pending.attempt));
+            assert_eq!(
+                pending
+                    .message
+                    .reply_to
+                    .as_ref()
+                    .map(|r| r.message_id.as_str()),
+                target
+            );
+        }
+    }
+    let sends = &app.threads.dots.room.as_ref().unwrap().pending_sends;
+    assert_eq!(sends.len(), 2);
+    assert_ne!(sends[0].attempt, sends[1].attempt);
     Ok(())
 }

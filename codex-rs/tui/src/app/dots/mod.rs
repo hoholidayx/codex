@@ -934,7 +934,7 @@ impl App {
         }
         if let Some(room) = self.threads.dots.room.as_mut() {
             #[cfg(unix)]
-            self.threads.dots.hook.park(room.generation);
+            self.threads.dots.hook.park();
             room.previews.pause();
             room.links.automations = Default::default();
             room.sync.blur();

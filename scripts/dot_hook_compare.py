@@ -153,11 +153,19 @@ class Mock(http.server.BaseHTTPRequestHandler):
         if path == prefix + "/messages" and self.command == "POST":
             request = json.loads(body)
             posted.append(request)
-            data = message(4 + len(posted), request["content"]["text"])
+            # m7 is the intervening Dot reply.
+            message_id = (5, 6, 8, 9)[len(posted) - 1]
+            data = message(message_id, request["content"]["text"])
             data.update(account_user_id="viewer", request_id=request["request_id"])
+            if "reply_to" in request:
+                data["reply_to"] = request["reply_to"]
+                data["reply_root_message_id"] = "m5"
+            if len(posted) == 4:
+                # Mismatched acknowledgement, and the read replica has no
+                # corresponding row yet. A late live echo follows recovery.
+                data["request_id"] = "wrong-request"
             if len(posted) == 2:
-                # Do not release the POST until the controller has observed
-                # the live confirmation, so the ordering is deterministic.
+                # Hold the POST response until the live echo can be observed.
                 push_row(data)
                 if not release_ack.wait(8):
                     return
@@ -387,10 +395,10 @@ screen_reader_detection_done = true
         replies = None
         serial = 0
 
-        def query(method="room.current", **kwargs):
+        def query(method="room.current", *, call_id=None, **kwargs):
             nonlocal serial
             serial += 1
-            request = dict(id=str(serial), method=method, **kwargs)
+            request = dict(id=call_id or str(serial), method=method, **kwargs)
             channel.sendall(json.dumps(request).encode() + b"\n")
             response = json.loads(replies.readline())
             assert response.pop("id") == request["id"]
@@ -398,7 +406,7 @@ screen_reader_detection_done = true
 
         empty = {"result": {"room": None}}
         try:
-            read(3)
+            read(5)
             wait_for_screen("for shortcuts")
             if control:
                 channel, _ = controller.accept()
@@ -407,9 +415,12 @@ screen_reader_detection_done = true
                 assert query() == {"error": "not_initialized"}
                 capabilities = ["room.current"]
                 if sending:
-                    capabilities.append("message.send")
+                    capabilities.extend(["message.send", "message.send.reply_to"])
                 assert query("initialize", version=1) == {
-                    "result": {"version": 1, "capabilities": capabilities}
+                    "error": "unsupported_version"
+                }
+                assert query("initialize", version=2) == {
+                    "result": {"version": 2, "capabilities": capabilities}
                 }
                 assert query() == empty
             p.sendcontrol("u")
@@ -520,7 +531,7 @@ screen_reader_detection_done = true
                 assert query() == empty
             if sending:
                 assert (
-                    query("message.send", **target, text="parked")["result"]["reason"]
+                    query("message.send", **target, text="parked")["error"]
                     == "stale_room"
                 )
             if enabled:
@@ -535,45 +546,36 @@ screen_reader_detection_done = true
             if sending:
                 text = "/agents\n原文  with spaces "
 
-                def send_text():
-                    return query("message.send", **target, text=text)["result"]
-
                 p.send("KEEP-DRAFT")
                 read(0.6)
-                assert send_text() == {"status": "failed", "reason": "draft_conflict"}
+                assert query("message.send", **target, text=text) == {
+                    "error": "draft_conflict"
+                }
                 assert "KEEP-DRAFT" in " ".join(s.display)
                 p.sendcontrol("u")
                 read(0.6)
                 assert not posted
-                attempts = set()
-                for n in [5, 6]:
-                    accepted = send_text()
-                    assert accepted["status"] == "accepted", accepted
-                    attempt = accepted["attempt_id"]
-                    assert attempt not in attempts
-                    attempts.add(attempt)
-                    # Keep draining the PTY while the official UI paints a
-                    # local echo. Blocking on the control socket can stall it.
+
+                def submit(index, body, **params):
+                    # Reusing a correlation ID is still a new command.
+                    result = query(
+                        "message.send", call_id="call", **target, text=body, **params
+                    )
+                    request_id = result["result"]["request_id"]
                     deadline = now() + 5
-                    while not select.select([channel], [], [], 0)[0]:
-                        assert now() < deadline, ("missing confirmation", n)
+                    while len(posted) < index and now() < deadline:
                         read(0.1)
-                    final = json.loads(replies.readline())
-                    assert final == {
-                        "id": str(serial),
-                        "result": {
-                            "status": "confirmed",
-                            "attempt_id": attempt,
-                            "message_id": f"m{n}",
-                        },
-                    }, final
-                    assert posted[-1] == {
-                        "content": {"text": text, "attachments": []},
-                        "request_id": attempt,
-                        "idempotency_token": attempt,
+                    wire = {
+                        "content": {"text": body, "attachments": []},
+                        "request_id": request_id,
+                        "idempotency_token": request_id,
                     }
-                    if n == 6:
-                        release_ack.set()
+                    if "reply_to" in params:
+                        wire["reply_to"] = {"message_id": params["reply_to"]}
+                    assert len(posted) == index and posted[-1] == wire, posted
+                    return request_id
+
+                def check_echo(n, request_id):
                     read(0.6)
                     if enabled:
                         for _ in range(12):
@@ -581,25 +583,61 @@ screen_reader_detection_done = true
                             assert not event["origin"].get("push_ids")
                             if event["messages"][-1]["id"] == f"m{n}":
                                 break
-                        echoes = [m for m in event["messages"] if m["author"] == "self"]
-                        assert [(m["id"], m["text"]) for m in echoes] == [
-                            (f"m{i}", text) for i in range(5, n + 1)
+                        assert [m["id"] for m in event["messages"]] == [
+                            f"m{i}" for i in range(1, n + 1)
                         ]
-                push_row(message(7, "DOT-REPLY"))
+                        row = event["messages"][-1]
+                        assert (
+                            row["author"] == "self" and row["request_id"] == request_id
+                        )
+                        assert row["text"] == posted[-1]["content"]["text"]
+                        return row
+
+                first_id = submit(1, text)
+                check_echo(5, first_id)
+                second_id = submit(2, text)
+                assert first_id != second_id
+                check_echo(6, second_id)
+                assert query() == selected
+                release_ack.set()
+                dot_reply = message(7, "DOT-REPLY")
+                dot_reply.update(
+                    reply_to={"message_id": "m5"}, reply_root_message_id="m5"
+                )
+                push_row(dot_reply)
                 read(1)
                 if enabled:
                     reply = until("push")
                     assert reply["origin"]["push_ids"] == ["m7"]
                     assert reply["messages"][-1]["author"] == "dot"
+                    assert reply["messages"][-1]["request_id"] is None
                     assert [m["id"] for m in reply["messages"]] == [
                         f"m{i}" for i in range(1, 8)
                     ]
                 assert query() == selected
                 assert "DOT-REPLY" in " ".join(s.display)
-                print(
-                    "H3a-2 verified HTTP-first, live-first, and separate Dot reply",
-                    flush=True,
+                for bad in ("m5", "missing", "local:pending"):
+                    assert query(
+                        "message.send", **target, text="blocked", reply_to=bad
+                    ) == {"error": "reply_unavailable"}
+                quoted = check_echo(8, submit(3, "REPLY-TO-CHILD", reply_to="m7"))
+                if enabled:
+                    assert (quoted["reply_to"], quoted["reply_root"]) == ("m7", "m5")
+                late_text = "LATE-REPLY"
+                attempt = submit(4, late_text, reply_to="m7")
+                wait_for_screen("Your message is back")
+                assert query() == selected
+                echo = message(9, late_text)
+                echo.update(
+                    account_user_id="viewer",
+                    request_id=attempt,
+                    reply_to={"message_id": "m7"},
+                    reply_root_message_id="m5",
                 )
+                push_row(echo)
+                check_echo(9, attempt)
+                assert query() == selected and len(posted) == 4
+                print("Verified queue IDs, nested reply and late self echo", flush=True)
             dotchildren = procs(p.pid)
             p.send("/agents")
             read(0.65)
@@ -659,7 +697,7 @@ screen_reader_detection_done = true
         )
         print("CLI, app-server, /dot and /agents:", stats, flush=True)
         assert calls["GET", "/socket"] == 2 and calls["POST", prefix + "/messages"] == (
-            2 if sending else 0
+            4 if sending else 0
         )
         assert "dot-native" not in appchildren + dotchildren + agentchildren
         return stats
