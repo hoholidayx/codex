@@ -1,18 +1,21 @@
 //! Translate one control line to a TUI action. Delivery stays with the TUI.
 use crate::app::App;
+use crate::app::dots::Room;
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::app_server_session::AppServerSession;
 use crate::dot::Event;
 use crate::dot::HookSend;
-use crate::dot::transport::Profile;
+use crate::dot::transport::Client;
 use crate::dot::transport::ReplyTo;
 use crate::tui::Tui;
 use serde_json::Value;
 use serde_json::json;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Once;
+use tempfile::TempPath;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
@@ -31,6 +34,8 @@ struct Current {
     generation: Uuid,
     #[serde(skip)]
     dispatch: AppEventSender,
+    #[serde(skip)]
+    client: Client,
 }
 
 pub(super) struct Control {
@@ -72,11 +77,12 @@ impl Control {
         }
     }
 
-    pub(super) fn present(&self, profile: &Profile, generation: Uuid, tx: &AppEventSender) {
+    pub(super) fn present(&self, room: &Room, tx: &AppEventSender) {
         let _ = self.room.send(Some(Current {
-            dot_id: profile.id.clone(),
-            room_id: profile.messaging_room_id.clone(),
-            generation,
+            dot_id: room.profile.id.clone(),
+            room_id: room.profile.messaging_room_id.clone(),
+            generation: room.generation,
+            client: room.client.clone(),
             dispatch: tx.clone(),
         }));
     }
@@ -104,19 +110,25 @@ impl Control {
 
 async fn serve(
     stream: UnixStream,
-    room: watch::Receiver<Option<Current>>,
+    mut room: watch::Receiver<Option<Current>>,
     send: bool,
 ) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
     let mut ready = false;
+    let dir = std::env::var_os("CODEX_DOT_IMAGE_DIR").and_then(|d| std::path::absolute(d).ok());
+    let mut files = Vec::new();
     loop {
         line.clear();
-        (&mut reader)
-            .take(MAX_LINE)
-            .read_until(b'\n', &mut line)
-            .await?;
+        let mut input = (&mut reader).take(MAX_LINE);
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = room.changed() => files.clear(),
+                n = input.read_until(b'\n', &mut line) => { n?; break; }
+            }
+        }
         if !line.ends_with(b"\n") {
             return Ok(());
         }
@@ -131,6 +143,9 @@ async fn serve(
                     Some("initialize") if req["version"] == 2 => {
                         ready = true;
                         let mut capabilities = vec!["room.current"];
+                        if dir.is_some() {
+                            capabilities.push("image.download");
+                        }
                         if send {
                             capabilities.extend(["message.send", "message.send.reply_to"]);
                         }
@@ -139,6 +154,25 @@ async fn serve(
                     Some("initialize") => json!({"id":id,"error":"unsupported_version"}),
                     _ if !ready => json!({"id":id,"error":"not_initialized"}),
                     Some("room.current") => json!({"id":id,"result":{"room":*room.borrow()}}),
+                    Some("image.download") if let Some(dir) = &dir => {
+                        // Drop an in-flight GET on park or switch, even if the room later resumes.
+                        let mut scope = room.clone();
+                        let result = tokio::select! {
+                            biased;
+                            _ = scope.changed() => Err("stale_room"),
+                            // Observe EOF without consuming the next command.
+                            Ok([]) | Err(_) = reader.fill_buf() => return Ok(()),
+                            result = download(&req, &room, dir) => result,
+                        };
+                        match result {
+                            Ok(path) => {
+                                let reply = json!({"id":id,"result":{"file_id":req["file_id"],"path":path.to_path_buf()}});
+                                files.push(path);
+                                reply
+                            }
+                            Err(reason) => json!({"id":id,"error":reason}),
+                        }
+                    }
                     Some("message.send") if send => match dispatch(&req, &room).await {
                         Ok(request) => json!({"id":id,"result":{"request_id":request}}),
                         Err(reason) => json!({"id":id,"error":reason}),
@@ -151,31 +185,70 @@ async fn serve(
     }
 }
 
+fn target(req: &Value) -> Result<(&str, Uuid), &'static str> {
+    let key = req["room_id"].as_str().ok_or("invalid_params")?;
+    let generation = req["generation"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or("invalid_params")?;
+    Ok((key, generation))
+}
+
+async fn download(
+    req: &Value,
+    room: &watch::Receiver<Option<Current>>,
+    dir: &Path,
+) -> Result<TempPath, &'static str> {
+    let (key, generation) = target(req)?;
+    let file = req["file_id"].as_str().ok_or("invalid_params")?;
+    let client = room
+        .borrow()
+        .as_ref()
+        .filter(|r| r.room_id == key && r.generation == generation)
+        .ok_or("stale_room")?
+        .client
+        .clone();
+    let bytes = client
+        .download_image(key, file)
+        .await
+        .ok_or("image_unavailable")?;
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let ext = image::guess_format(&bytes)
+            .ok()
+            .and_then(|f| f.extensions_str().first().copied())
+            .unwrap_or("img");
+        let mut out = tempfile::Builder::new()
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(dir)?;
+        out.write_all(&bytes)?;
+        Ok::<_, io::Error>(out.into_temp_path())
+    })
+    .await
+    .map_err(|_| "write_failed")?
+    .map_err(|_| "write_failed")
+}
+
 async fn dispatch(
     req: &Value,
     room: &watch::Receiver<Option<Current>>,
 ) -> Result<Uuid, &'static str> {
-    let (Some(key), Some(generation), Some(text)) = (
-        req["room_id"].as_str(),
-        req["generation"].as_str().and_then(|s| s.parse().ok()),
-        req["text"].as_str().filter(|s| !s.trim().is_empty()),
-    ) else {
-        return Err("invalid_params");
-    };
+    let (key, generation) = target(req)?;
+    let text = req["text"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("invalid_params")?;
     // Do not silently turn an invalid quote or an attachment into plain text.
     let reply_to = match req.get("reply_to") {
         None => None,
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
         _ => return Err("invalid_params"),
     };
-    if req.as_object().is_some_and(|obj| {
-        obj.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "id" | "method" | "room_id" | "generation" | "text" | "reply_to"
-            )
-        })
-    }) {
+    if ["attachments", "files", "images"]
+        .iter()
+        .any(|field| req.get(*field).is_some())
+    {
         return Err("invalid_params");
     }
     let (accepted, queued) = oneshot::channel();
@@ -232,9 +305,8 @@ impl HookSend {
         let reply = if let Some(id) = &self.reply_to {
             // Passing an invalid external ID into send_dot_message installs a retry draft.
             let parent = room
-                .messages
-                .iter()
-                .find(|m| m.id == *id && room.can_send_reply(m))
+                .reply_parent(id)
+                .filter(|parent| room.can_send_reply(parent))
                 .ok_or("reply_unavailable")?;
             Some(ReplyTo {
                 message_id: parent.id.clone(),

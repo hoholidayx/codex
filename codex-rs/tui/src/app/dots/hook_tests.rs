@@ -421,6 +421,8 @@ async fn rejects_malformed_quotes_and_attachments_before_dispatch() -> color_eyr
         ("reply_to", json!(7)),
         ("reply_to", json!({"message_id":"m"})),
         ("attachments", json!(["file"])),
+        ("images", json!(["picture"])),
+        ("files", json!(["file"])),
     ] {
         let mut req = json!({"id":"q","method":"message.send","room_id":"room","generation":Uuid::new_v4(),"text":"hi"});
         req[field] = value;
@@ -450,8 +452,15 @@ async fn each_dispatch_returns_only_its_own_queue_id() -> color_eyre::Result<()>
         "parent",
         "dot-member",
     ))?));
+    let mut thread = crate::app::dots::reply_history::ReplyThreadHistory::new("parent".into());
+    let mut child = row("child", "dot-member");
+    child["reply_root_message_id"] = json!("parent");
+    thread
+        .replies
+        .insert("child".into(), Arc::new(serde_json::from_value(child)?));
+    room.reply_histories.push(thread);
     dots.observe(Some("room"), Source::Open, &app.app_event_tx);
-    for target in [None, Some("parent"), Some("missing")] {
+    for target in [None, Some("parent"), Some("child"), Some("missing")] {
         let (accepted, queued) = tokio::sync::oneshot::channel();
         let event = Event::HookSend(crate::dot::HookSend {
             room: "room".into(),
@@ -479,7 +488,11 @@ async fn each_dispatch_returns_only_its_own_queue_id() -> color_eyre::Result<()>
         }
     }
     let sends = &app.threads.dots.room.as_ref().unwrap().pending_sends;
-    assert_eq!(sends.len(), 2);
+    assert_eq!(sends.len(), 3);
+    assert_eq!(
+        sends[2].message.reply_root_message_id.as_deref(),
+        Some("parent")
+    );
     assert_ne!(sends[0].attempt, sends[1].attempt);
     Ok(())
 }

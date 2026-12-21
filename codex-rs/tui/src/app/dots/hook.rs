@@ -208,7 +208,7 @@ impl State {
         if matches!(source, Source::Open | Source::Resume)
             && let Some(control) = &self.hook.control
         {
-            control.present(&room.profile, room.generation, tx);
+            control.present(room, tx);
         }
         self.hook.output.get_or_init(start);
         let Some(tx) = self.hook.sender() else { return };

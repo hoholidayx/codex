@@ -247,13 +247,13 @@ impl Client {
         None
     }
 
-    pub(crate) async fn download_preview(
+    // A label is still useful to the TUI when the image itself is unavailable.
+    async fn image_data(
         &self,
         room: &str,
         file: &str,
-        decoder: &PreviewDecoder,
         retry: &RetryDeadline,
-    ) -> Option<ReceivedFile> {
+    ) -> Option<(Option<String>, Option<Vec<u8>>)> {
         #[derive(Deserialize)]
         struct Location {
             id: String,
@@ -277,14 +277,38 @@ impl Client {
         if location.id != file {
             return None;
         }
-        let preview = async {
+        let bytes = async {
             if is_image_type(&location.mime_type) != Some(true) {
                 return None;
             }
             let source = download_location(&self.base, &location.download_url)?;
-            let bytes = self.preview_bytes(source, MAX_IMAGE_BYTES, retry).await?;
+            self.preview_bytes(source, MAX_IMAGE_BYTES, retry).await
+        }
+        .await;
+        Some((location.name, bytes))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn download_image(&self, room: &str, file: &str) -> Option<Vec<u8>> {
+        let (_, bytes) = self
+            .image_data(room, file, &RetryDeadline::default())
+            .await?;
+        self.check_login().await.ok()?;
+        bytes
+    }
+
+    pub(crate) async fn download_preview(
+        &self,
+        room: &str,
+        file: &str,
+        decoder: &PreviewDecoder,
+        retry: &RetryDeadline,
+    ) -> Option<ReceivedFile> {
+        let (name, bytes) = self.image_data(room, file, retry).await?;
+        let preview = async {
+            let bytes = bytes?;
             let permit = decoder.0.clone().acquire_owned().await.ok()?;
-            PreviewDecoder::decode(permit, bytes, location.name.clone())
+            PreviewDecoder::decode(permit, bytes, name.clone())
                 .await
                 .ok()?
         }
@@ -292,7 +316,7 @@ impl Client {
         self.check_login().await.ok()?;
         preview
             .map(ReceivedFile::Image)
-            .or_else(|| location.name.map(ReceivedFile::Label))
+            .or_else(|| name.map(ReceivedFile::Label))
     }
 
     /// Keeps the completed prefix if a later upload fails. A replaced source file starts a

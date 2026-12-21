@@ -5,6 +5,7 @@ import collections
 import datetime
 import hashlib
 import http.server
+import io
 import json
 import re
 import select
@@ -39,6 +40,7 @@ sockets = []
 history = []
 posted = []
 release_ack = threading.Event()
+colors = {"red": (255, 0, 0), "blue": (0, 0, 255)}
 
 
 def message(n, text):
@@ -150,7 +152,30 @@ class Mock(http.server.BaseHTTPRequestHandler):
             prefix + "/read": {},
             "/models": {"models": []},
         }.get(path)
-        if path == prefix + "/messages" and self.command == "POST":
+        if path.startswith(prefix + "/files/"):
+            key = path.split("/")[-1]
+            data = {
+                "id": key,
+                "name": key + ".png",
+                "mime_type": {"note": "text/plain", "blue": "image/jpeg"}.get(
+                    key, "image/png"
+                ),
+                "download_url": "/estuary/content?id=" + key,
+            }
+        elif path == "/estuary/content":
+            from PIL import Image
+
+            key = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)["id"][0]
+            if key == "late":
+                # The control request must finish on park before the GET completes.
+                release_ack.wait(8)
+                return
+            out = io.BytesIO()
+            Image.new("RGB", (480, 240), colors[key]).save(
+                out, "JPEG" if key == "blue" else "PNG"
+            )
+            data = out.getvalue()
+        elif path == prefix + "/messages" and self.command == "POST":
             request = json.loads(body)
             posted.append(request)
             # m7 is the intervening Dot reply.
@@ -180,9 +205,15 @@ class Mock(http.server.BaseHTTPRequestHandler):
                     rows.append(m4)
                 after = params.get("after", [""])[0]
                 data["items"].extend(m for m in rows if m["id"] > after)
-        b = json.dumps(data or {}).encode()
+        binary = isinstance(data, bytes)
+        b = data if binary else json.dumps(data or {}).encode()
         self.send_response(200 if data is not None else 404)
-        self.send_header("Content-Type", "application/json")
+        self.send_header(
+            "Content-Type",
+            ("image/jpeg" if key == "blue" else "image/png")
+            if binary
+            else "application/json",
+        )
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         try:
@@ -220,7 +251,7 @@ def push_row(row):
     )
 
 
-def run(exe, enabled=False, control=False, sending=False):
+def run(exe, enabled=False, control=False, sending=False, images=False):
     posted.clear()
     release_ack.clear()
     live.clear()
@@ -265,6 +296,11 @@ def run(exe, enabled=False, control=False, sending=False):
             env["CODEX_DOT_CONTROL_SOCKET"] = control_path
         if sending:
             env["CODEX_DOT_ALLOW_SEND"] = "1"
+        if images:
+            directory = Path(td).resolve() / "dot images"
+            directory.mkdir()
+            if enabled:
+                env["CODEX_DOT_IMAGE_DIR"] = str(directory)
         if enabled:
             env["CODEX_DOT_HOOK_SOCKET"] = path
 
@@ -406,14 +442,17 @@ screen_reader_detection_done = true
 
         empty = {"result": {"room": None}}
         try:
-            read(5)
+            # The composer can paint before the embedded coding thread starts.
             wait_for_screen("for shortcuts")
+            read(5)
             if control:
                 channel, _ = controller.accept()
                 channel.settimeout(2)
                 replies = channel.makefile("rb", buffering=0)
                 assert query() == {"error": "not_initialized"}
                 capabilities = ["room.current"]
+                if images:
+                    capabilities.append("image.download")
                 if sending:
                     capabilities.extend(["message.send", "message.send.reply_to"])
                 assert query("initialize", version=1) == {
@@ -440,6 +479,13 @@ screen_reader_detection_done = true
                 assert set(identity) == {"dot_id", "room_id", "generation"}
                 assert identity["dot_id"] == "dot" and identity["room_id"] == room
                 assert identity["generation"]
+                # Only the request has a 4096-byte ceiling.
+                probe = {"id": "", "method": "room.current"}
+                probe["id"] = "x" * (4095 - len(json.dumps(probe)))
+                channel.sendall(json.dumps(probe).encode() + b"\n")
+                response = replies.readline()
+                assert len(response) > 4096
+                assert json.loads(response) == {"id": probe["id"], **selected}
                 for method in ["send", "dot.open", "room.switch"]:
                     assert query(method, text="forbidden") == {
                         "error": "unknown_method"
@@ -450,6 +496,10 @@ screen_reader_detection_done = true
                         "error": "unknown_method"
                     }
                 assert query() == selected
+                if not images:
+                    assert query("image.download", **target, file_id="red") == {
+                        "error": "unknown_method"
+                    }
             if enabled:
                 conn, _ = listener.accept()
                 conn.settimeout(2)
@@ -496,6 +546,121 @@ screen_reader_detection_done = true
             # Separate the initial retry tick from the subscription snapshot.
             send_ws(sockets[0], subscribed)
             read(0.75)
+            if images:
+                from PIL import Image
+
+                for n, keys in [(2, ["red"]), (3, ["blue", "red", "note", "late"])]:
+                    item = message(n, "" if n == 2 else "two")
+                    item["content"]["attachments"] = [
+                        {"type": "file", "file_id": key, "file": {"name": "same.png"}}
+                        for key in keys
+                    ]
+                    push_row(item)
+                    read(1)
+                assert not any("/files/" in k[1] for k in calls) and not posted
+                if not enabled:
+                    return
+                with conn, stream:
+                    assert until("push")["origin"]["push_ids"] == ["m2"]
+                    second = until("push")
+                    assert second["origin"]["push_ids"] == ["m3"]
+                    rows = second["messages"][-2:]
+                    assert not rows[0]["text"] and rows[1]["text"] == "two"
+                    assert [f["id"] for f in rows[1]["files"]] == keys
+
+                    def fetch(key):
+                        return query("image.download", **target, file_id=key)
+
+                    assert query("image.download", **target) == {
+                        "error": "invalid_params"
+                    }
+                    assert query(
+                        "image.download",
+                        room_id="other",
+                        generation=target["generation"],
+                        file_id="red",
+                    ) == {"error": "stale_room"}
+                    assert query(
+                        "image.download",
+                        room_id=room,
+                        generation="00000000-0000-0000-0000-000000000000",
+                        file_id="red",
+                    ) == {"error": "stale_room"}
+                    assert fetch("note") == {"error": "image_unavailable"}
+                    assert calls["GET", "/estuary/content"] == 0
+                    paths = []
+                    for key in ("blue", "red"):
+                        result = fetch(key)["result"]
+                        path = Path(result["path"])
+                        assert (
+                            result["file_id"] == key
+                            and path.is_absolute()
+                            and path.parent == directory
+                        )
+                        with Image.open(path) as img:
+                            assert img.format == (
+                                "JPEG" if key == "blue" else "PNG"
+                            ) and img.size == (480, 240)
+                            assert (
+                                max(
+                                    abs(a - b)
+                                    for a, b in zip(img.getpixel((40, 40)), colors[key])
+                                )
+                                <= 2
+                            )
+                        paths.append(path)
+                    assert (
+                        len(set(paths)) == 2 and calls["GET", "/estuary/content"] == 2
+                    )
+                    assert calls["GET", prefix + "/files/red"] == 1
+                    directory.rename(directory.with_name("moved"))
+                    assert fetch("red") == {"error": "write_failed"}
+                    directory.with_name("moved").rename(directory)
+
+                    def hold_download():
+                        count = calls["GET", "/estuary/content"]
+                        request = dict(
+                            id="late", method="image.download", **target, file_id="late"
+                        )
+                        channel.sendall(json.dumps(request).encode() + b"\n")
+                        for _ in range(20):
+                            if calls["GET", "/estuary/content"] > count:
+                                return
+                            read(0.1)
+                        raise AssertionError("missing image GET")
+
+                    hold_download()
+                    p.send("\x1f")
+                    read(1.2)
+                    until("parked")
+                    assert json.loads(replies.readline()) == {
+                        "id": "late",
+                        "error": "stale_room",
+                    }
+                    assert query() == empty
+                    assert fetch("red") == {"error": "stale_room"}
+                    assert not list(directory.iterdir()) and not posted
+
+                    p.send("\x1f")
+                    read(2)
+                    until("resume")
+                    # A following command must not be lost to EOF detection.
+                    req = dict(
+                        id="one", method="image.download", **target, file_id="red"
+                    )
+                    channel.sendall(
+                        json.dumps(req).encode()
+                        + b'\n{"id":"two","method":"room.current"}\n'
+                    )
+                    saved = Path(json.loads(replies.readline())["result"]["path"])
+                    assert saved.exists()
+                    assert json.loads(replies.readline()) == {"id": "two", **selected}
+                    hold_download()
+                    replies.close()
+                    channel.close()
+                    read(1)
+                    assert not list(directory.iterdir()) and not release_ack.is_set()
+                return
             live.set()
             push_row(m3)
             read(4)
@@ -593,7 +758,7 @@ screen_reader_detection_done = true
                         assert row["text"] == posted[-1]["content"]["text"]
                         return row
 
-                first_id = submit(1, text)
+                first_id = submit(1, text, metadata={"source": "local-only"})
                 check_echo(5, first_id)
                 second_id = submit(2, text)
                 assert first_id != second_id
@@ -704,12 +869,24 @@ screen_reader_detection_done = true
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or not __debug__:
-        sys.exit("Usage: python3 dot_hook_compare.py BASELINE CANDIDATE")
+    if len(sys.argv) < 3 or sys.argv[3:] not in ([], ["--images"]) or not __debug__:
+        sys.exit("Usage: python3 dot_hook_compare.py BASELINE CANDIDATE [--images]")
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server:
         base = "http://127.0.0.1:" + str(server.server_port)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            if sys.argv[3:]:
+                run(str(Path(sys.argv[1]).resolve()), images=True)
+                run(
+                    str(Path(sys.argv[2]).resolve()),
+                    enabled=True,
+                    control=True,
+                    images=True,
+                )
+                print(
+                    "IMAGES PASS: on demand, original PNG/JPEG dimensions, metadata, failures and park"
+                )
+                sys.exit(0)
             baseline, candidate = (run(str(Path(e).resolve())) for e in sys.argv[1:])
             assert baseline == candidate
             for events, control in [(True, False), (False, True), (True, True)]:
