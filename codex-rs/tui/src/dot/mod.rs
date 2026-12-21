@@ -62,7 +62,7 @@ pub(crate) struct HookSend {
     pub room: String,
     pub reply_to: Option<String>,
     pub generation: Uuid,
-    pub text: String,
+    pub draft: Box<crate::chatwidget::UserMessage>,
     pub accepted: tokio::sync::oneshot::Sender<Result<Uuid, &'static str>>,
 }
 

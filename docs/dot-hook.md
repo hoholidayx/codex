@@ -1,4 +1,4 @@
-# Dot TUI Hook · H3b 按需收图
+# Dot TUI Hook · H3c-1 单图发送
 
 2026-12-22，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
 
@@ -8,7 +8,7 @@
 
 同文件的 `park_dot` 与 [account.rs](../codex-rs/tui/src/app/dots/account.rs) 的关闭、功能停用和登录状态重置通知 Hook，覆盖不经过上述事件尾部的切换。官方 TUI 决定已读、心跳、后台处理和预览。H2 通道只输出。H3a-1 在既有 Hook 内增加[只读控制通道](../codex-rs/tui/src/app/dots/hook_control.rs)，复用前台展示及失活通知，未增加官方挂点。
 
-[控制通道](../codex-rs/tui/src/app/dots/hook_control.rs) 将文字和可选引用转换成 Unix 专用的 [HookSend](../codex-rs/tui/src/dot/mod.rs)。TUI 在派发时核对前台和手动草稿。外部引用按官方 `Room::reply_parent` 查找主列表或已载入回复线程中的目标，再用 `Room::can_send_reply` 判断是否可引用，避免无效目标进入重试草稿。[App::send_dot_message](../codex-rs/tui/src/app/dots/sending.rs) 同步入队，Hook 只取本次追加的队列项 ID。登录、发送、确认和恢复均由官方代码处理。
+[控制通道](../codex-rs/tui/src/app/dots/hook_control.rs) 将本轮原文、单张本地图片和可选引用转换成 Unix 专用的 [HookSend](../codex-rs/tui/src/dot/mod.rs)。TUI 在派发时核对前台和手动草稿。外部引用按官方 `Room::reply_parent` 查找主列表或已载入回复线程中的目标，再用 `Room::can_send_reply` 判断是否可引用，避免无效目标进入重试草稿。TUI 从输入框生成图注，Hook 直接使用传入的原文。两者通过 [App::enqueue_dot_message](../codex-rs/tui/src/app/dots/sending.rs) 同步入队，Hook 只取本次追加的队列项 ID。登录、发送、确认和恢复均由官方代码处理。
 
 ## 启用
 
@@ -19,9 +19,9 @@
 | `CODEX_DOT_HOOK_SOCKET` | 首次展示前台房间 | H2 事件 v2，只写 |
 | `CODEX_DOT_IMAGE_DIR` | 随控制通道启用，默认关闭 | 用已有目录保存选定的房间图片 |
 | `CODEX_DOT_CONTROL_SOCKET` | TUI 构造 Dot 状态时，允许在开房前握手 | 控制 v2，默认只读 |
-| `CODEX_DOT_ALLOW_SEND=1` | 与控制通道同时生效 | 允许当前控制端向已展示的前台房间发送文字或引用回复 |
+| `CODEX_DOT_ALLOW_SEND=1` | 与控制通道同时生效 | 允许当前控制端向已展示的前台房间发送文字、引用回复或单张图片 |
 
-每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3b` 是直接编译的实验 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
+每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3c1` 是直接编译的实验 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
 
 ```sh
 root=/Volumes/WorkSSD/projects/codex/runtime
@@ -29,7 +29,7 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
   CODEX_DOT_HOOK_SOCKET="$root/hook/events.sock" \
   CODEX_DOT_CONTROL_SOCKET="$root/hook/control.sock" \
   CODEX_DOT_ALLOW_SEND=0 \
-  "$root/bin/codex-dot-hook-h3b" --no-daemon --enable tui_dots
+  "$root/bin/codex-dot-hook-h3c1" --no-daemon --enable tui_dots
 ```
 
 去掉发送变量并重启可恢复只读，去掉控制变量可仅保留 H2。按需下载需额外设置下文的图片目录。完全回退时退出实验版，使用原有 `codex-dot` 或系统 CLI。旧版控制端需搭配其 v1 构建。
@@ -40,7 +40,7 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 
 ```jsonl
 {"id":"1","method":"initialize","version":2}
-{"id":"1","result":{"version":2,"capabilities":["room.current","message.send","message.send.reply_to"]}}
+{"id":"1","result":{"version":2,"capabilities":["room.current","message.send","message.send.reply_to","message.send.image"]}}
 {"id":"2","method":"room.current"}
 {"id":"2","result":{"room":{"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8"}}}
 {"id":"3","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","text":"第一行\n第二行"}
@@ -51,9 +51,23 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 
 - 默认只有 `room.current`。未开房、停放和关闭时返回 `room: null`。发送需单次设置 `CODEX_DOT_ALLOW_SEND=1`。原样带回前台房间和代次，引用可选，只传直接父消息 ID。控制请求每行含换行最多 4096 字节，超长时断开。响应和事件按换行读取，可以超过 4096 字节。单次写入阻塞超过 5 秒结束对应连接。
 - `id` 仅匹配请求与响应。重复使用会派发新命令。发送成功响应的 `request_id` 表示官方入队标识。失败后重发同文并引用同一目标时，官方可能沿用原 ID。调用方按本地调用区分轮次，不能假定每次都有新 ID。调用方在同一房间和代次的 H2 快照中按 `author=self` 和 `request_id` 匹配本人回显，取消息 `id`。Dot 的 `reply_to` 可以指向该消息。非本人消息的 `request_id` 为 null。
-- `message.send` 忽略 `metadata` 等无关字段。当前不支持的 `attachments`、`files`、`images` 和格式错误的 `reply_to` 仍返回 `invalid_params`，防止丢掉附件或引用后直接发送正文。
+- `message.send` 忽略 `metadata` 等无关字段。不支持的 `attachments`、`files` 以及格式错误的 `images` 或 `reply_to` 仍返回 `invalid_params`，防止丢掉附件或引用后直接发送正文。
 - 对于发送，控制通道单独使用时只知道入队结果。Hook 不等待投递、不去重、不补发。断连、没有看到回显或结果不明时由调用方核对。投递失败和重试草稿沿用官方 TUI 行为。
 - 错误示例为 `{"id":"4","error":"stale_room"}`。换房、手动草稿冲突、无效目标或参数分别返回 `stale_room`、`draft_conflict`、`reply_unavailable`、`invalid_params`。未入队返回 `not_queued`，派发失联返回 `unavailable`。握手版本不符返回 `unsupported_version`，只读时发送返回 `unknown_method`。
+
+## H3c-1 单图发送
+
+握手中的 `message.send.image` 是 `message.send` 的能力标记。沿用控制 v2 和 `CODEX_DOT_ALLOW_SEND=1`，开启发送就允许控制端指定 TUI 可读的本地图片。`CODEX_DOT_IMAGE_DIR` 只用于下载。若要保留文字发送并关闭发图，可回退到 `runtime/bin/codex-dot-hook-h3b`。
+
+```jsonl
+{"id":"5","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","images":["/tmp/dot images/sample 1.png"]}
+{"id":"5","result":{"request_id":"c0de69cc-611f-4c3b-97c1-f5c9d9826aa6"}}
+{"id":"6","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","images":["/tmp/dot images/sample 2.jpeg"],"text":"请读出图中数字和左右颜色。"}
+{"id":"6","result":{"request_id":"dc487bc5-1516-47e6-a4b9-475537cf4882"}}
+```
+
+- `images` 出现时传一个非空本地路径组成的数组。建议用绝对路径。路径交给官方上传流程，不解析 URL。纯图可省略 `text` 或传空串，图文保留首尾空白、换行和字面量 `[Image #1]`。仅文字仍需非空白正文。
+- 返回官方队列中的 `retry.request`，图片任务的 `attempt` 只在本地标记上传尝试。入队时可能还没有读文件。等到 H2 本人回显带上文件 ID 再清理本地图片，失败后若要用官方草稿重试，保留原文件。重试期间更换文件可能改变请求 ID，留给 H3c-2 验证。
 
 ## H3b 按需下载房间图片
 
@@ -132,10 +146,11 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
   just test -p codex-tui --locked --retries 0
   python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex"
   python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex" --images
+  python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex" --upload
 )
 ```
 
-[对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版全关、仅事件、仅控制和双开。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前事件通道尚未连接，控制通道可握手且房间为空，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。五组只读对照 `MATCH` 后，再用双通道和仅控制分别开启发送，各自验证四次 POST，包含普通文字两次、嵌套回复一次和模拟错误确认一次。另用 `--images` 在无图形预览的 PTY 下对照原版和实验版，验证按需下载、连续请求、停放和断开控制连接时的清理。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
+[对照脚本](../scripts/dot_hook_compare.py)只允许被测 CLI 访问回环服务及指定的本地 socket。依次运行原版、实验版全关、仅事件、仅控制和双开。订阅确认在首屏后发出，避免和官方首次重试同时触发。对比版本、App Server 初始化、子进程、Dot 请求计数及分页参数。确认提交 /dot 前事件通道尚未连接，控制通道可握手且房间为空，终端在首屏、补齐、重连和恢复后各标记按序且仅出现一次。单房间场景逐帧核对代次和可用的房间身份，停放后只允许恢复或关闭。插件轮询和账号刷新按定时任务运行，不纳入次数比较。五组只读对照 `MATCH` 后，再用双通道和仅控制分别开启发送，各自验证四次 POST，包含普通文字两次、嵌套回复一次和模拟错误确认一次。另用 `--images` 在无图形预览的 PTY 下对照原版和实验版，验证按需下载、连续请求、停放和断开控制连接时的清理。`--upload` 单独跑实验版，模拟接收方解码两次上传并核对提交与本人回显。图片专项使用各自的操作序列，重连和 `/agents` 由常规对照覆盖。全套测试还可能在仓库内生成 nextest 报告和临时编辑器文件，核对后清理本次产物。
 
 ## H1 离线验收记录
 
@@ -251,3 +266,19 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
 - 一次性 PTY 对照让主列表只含 m1 和 m3，进入 Replies 后才载入 m2。引用 m2，初验版返回 `reply_unavailable`，修订版仅发一次 POST，直接目标为 m2。加入 `metadata` 后，初验版先报 `invalid_params`，修订版可发送，服务端不含该字段。
 - `--images` 通过。服务端暂缓内容响应，停放后原命令返回 `stale_room`。恢复后连续发送下载和查询，顺序收到路径与房间。再次暂缓下载并关闭控制端，1 秒后目录为空，模拟服务仍未放行。断连观察复用原有异步读取，没有后台探测任务。
 - Dot 专项 96/96，完整 TUI 7262 通过、10 跳过。常规七组 PTY 通过，五组只读 `MATCH`，两组发送各 4 次 POST。房间查询覆盖含换行正好 4096 字节的请求，返回超过 4096 字节的完整响应。格式、工作区清单、Ruff 和文档示例检查通过。开发版链接器仍提示异常展开表较大。
+
+## H3c-1 验收 · 2026-12-22
+
+基于 `e395f9d`，WorkSSD 实验构建 `runtime/bin/codex-dot-hook-h3c1`，arm64 UUID `862E195C-CAB6-3917-97EB-AA8BCE13E165`。未增加 TUI 事件、上传接口或 H2 字段。
+
+- Dot 专项 97/97，完整 TUI 7263 通过、10 跳过。Rust 用例区分上传尝试和发布 ID，检查图注及附件。常规七组 PTY 通过，五组只读 `MATCH`，两组发送各 4 次 POST。`--images` 通过。
+- `--upload` 通过。先拒绝双图，再分别发送无正文 PNG 和附原文 JPEG。每次只有一次文件上传和一次消息提交。回环服务核对文件名、MIME、480×240 尺寸、色块、空正文或含空白与占位符字样的原文。正文无路径。提交 ID、幂等标识及 H2 本人回显与入队 ID 一致，文件 ID 对应，未标成 Dot 来信。脚本等待响应时持续读取 PTY，避免进度刷新阻塞终端。
+- 一次性回环复测用带文字的缺失图片路径。H3b 开启发送时握手无发图标记，返回 `invalid_params`。H3c-1 只读返回 `unknown_method`，开启发送时先返回入队 ID。三组随后观察两秒，均无上传或消息提交，房间仍可查询。
+- 真实主房间使用 WorkSSD 既有 `runtime/home` 和 `runtime/cache`，与原版分时运行。启动参数为 `--no-daemon --no-alt-screen --enable tui_dots`，开启事件、控制、发送及按需下载。生成两张 768×512 合成图，每张绘制随机六位数和两块颜色。文件名和消息文字不含答案。各发一次，按本人回显的文件 ID 下载并解码核对尺寸与色块。
+
+| 消息 | 首帧 | 入队 | 本人回显带附件 | 下载并核对像素 | Dot 回信 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| PNG 纯图，左红右蓝 | 2.489 | 0.001 | 5.134 | 11.370 | 重开后确认 Dot 收到图片并询问处理意图。未测得回信时间 |
+| JPEG 附文字，左绿右黄 | 2.844 | 0.001 | 4.649 | 5.895 | 13.029 秒，正确读出随机数字与左右颜色 |
+
+首帧从打开 `/dot` 计时，其余各列从发出 `message.send` 累计，单位为秒。上传完成没有单独时间戳。首次脚本等待取图时暂停读取 H2，随后只读到半行 JSON。重开后用独立线程读事件，核对原回信，未重发纯图。第二次停放后检查了临时文件释放。纯图仅验证对端确认收到，图文另验证对端识图。没有测试多图、上传中断、重试换图、Pi 或 Orca。

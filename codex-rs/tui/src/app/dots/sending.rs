@@ -171,6 +171,18 @@ impl App {
         retry: Option<crate::dot::RetryDraft>,
     ) {
         let text = images::caption(&draft);
+        self.enqueue_dot_message(tui, server, key, (draft, text), reply_to, retry);
+    }
+
+    pub(super) fn enqueue_dot_message(
+        &mut self,
+        tui: &mut tui::Tui,
+        server: &AppServerSession,
+        key: String,
+        (draft, text): (crate::chatwidget::UserMessage, String),
+        reply_to: Option<ReplyTo>,
+        retry: Option<crate::dot::RetryDraft>,
+    ) {
         let has_images = !draft.local_images.is_empty();
         let decoder = (has_images && self.preview_image_protocol(tui).is_some())
             .then(|| self.threads.dots.decoder.clone());

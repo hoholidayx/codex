@@ -147,7 +147,11 @@ async fn serve(
                             capabilities.push("image.download");
                         }
                         if send {
-                            capabilities.extend(["message.send", "message.send.reply_to"]);
+                            capabilities.extend([
+                                "message.send",
+                                "message.send.reply_to",
+                                "message.send.image",
+                            ]);
                         }
                         json!({"id":id,"result":{"version":2,"capabilities":capabilities}})
                     }
@@ -235,9 +239,22 @@ async fn dispatch(
     room: &watch::Receiver<Option<Current>>,
 ) -> Result<Uuid, &'static str> {
     let (key, generation) = target(req)?;
-    let text = req["text"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
+    let images = match req.get("images") {
+        None => Vec::new(),
+        Some(Value::Array(paths)) => match paths.as_slice() {
+            [Value::String(path)] if !path.is_empty() => vec![PathBuf::from(path)],
+            _ => return Err("invalid_params"),
+        },
+        _ => return Err("invalid_params"),
+    };
+    let text = match req.get("text") {
+        None => None,
+        Some(Value::String(text)) if !images.is_empty() || !text.trim().is_empty() => {
+            Some(text.clone())
+        }
+        _ => return Err("invalid_params"),
+    };
+    let draft = crate::chatwidget::create_initial_user_message(text, images, vec![])
         .ok_or("invalid_params")?;
     // Do not silently turn an invalid quote or an attachment into plain text.
     let reply_to = match req.get("reply_to") {
@@ -245,10 +262,7 @@ async fn dispatch(
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
         _ => return Err("invalid_params"),
     };
-    if ["attachments", "files", "images"]
-        .iter()
-        .any(|field| req.get(*field).is_some())
-    {
+    if req.get("attachments").is_some() || req.get("files").is_some() {
         return Err("invalid_params");
     }
     let (accepted, queued) = oneshot::channel();
@@ -259,7 +273,7 @@ async fn dispatch(
         .send(AppEvent::Dot(Event::HookSend(HookSend {
             room: key.to_owned(),
             generation,
-            text: text.to_owned(),
+            draft: Box::new(draft),
             reply_to,
             accepted,
         })));
@@ -319,11 +333,12 @@ impl HookSend {
         };
         // TUI dispatch is synchronous. Only the newly appended entry belongs to this call.
         let index = room.pending_sends.len();
-        app.send_dot_message(
+        // The control text has no composer placeholders. Preserve its whitespace.
+        app.enqueue_dot_message(
             tui,
             server,
             self.room.clone(),
-            self.text.clone().into(),
+            ((*self.draft).clone(), self.draft.text.clone()),
             reply,
             None,
         );
@@ -332,7 +347,8 @@ impl HookSend {
             .room
             .as_ref()
             .and_then(|r| r.pending_sends.get(index))
-            .map(|p| p.attempt)
+            // For images, attempt only identifies the local upload worker.
+            .map(|p| p.retry.request)
             .ok_or("not_queued")
     }
 }

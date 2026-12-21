@@ -421,7 +421,11 @@ async fn rejects_malformed_quotes_and_attachments_before_dispatch() -> color_eyr
         ("reply_to", json!(7)),
         ("reply_to", json!({"message_id":"m"})),
         ("attachments", json!(["file"])),
-        ("images", json!(["picture"])),
+        ("images", json!([])),
+        ("images", json!(["a", "b"])),
+        ("images", json!([""])),
+        ("images", json!([1])),
+        ("images", json!("picture")),
         ("files", json!(["file"])),
     ] {
         let mut req = json!({"id":"q","method":"message.send","room_id":"room","generation":Uuid::new_v4(),"text":"hi"});
@@ -465,7 +469,7 @@ async fn each_dispatch_returns_only_its_own_queue_id() -> color_eyre::Result<()>
         let event = Event::HookSend(crate::dot::HookSend {
             room: "room".into(),
             generation,
-            text: "identical".into(),
+            draft: Box::new("identical".into()),
             reply_to: target.map(String::from),
             accepted,
         });
@@ -494,5 +498,41 @@ async fn each_dispatch_returns_only_its_own_queue_id() -> color_eyre::Result<()>
         Some("parent")
     );
     assert_ne!(sends[0].attempt, sends[1].attempt);
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_send_returns_the_publication_id_and_preserves_the_caption() -> color_eyre::Result<()>
+{
+    let mut app = make_test_app().await;
+    let (mut server, client) = connect_fixture_dot(&mut app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    install_fixture_dot(&mut app, &mut tui, client);
+    let (control, _peer) = control::Control::pair(true)?;
+    let dots = &mut app.threads.dots;
+    dots.hook.control = control;
+    let generation = dots.room.as_ref().unwrap().generation;
+    dots.observe(Some("room"), Source::Open, &app.app_event_tx);
+    let text = "  [Image #1]\n原文  ";
+    let draft = crate::chatwidget::create_initial_user_message(
+        Some(text.into()),
+        vec!["single.png".into()],
+        vec![],
+    )
+    .unwrap();
+    let (accepted, queued) = tokio::sync::oneshot::channel();
+    let event = Event::HookSend(crate::dot::HookSend {
+        room: "room".into(),
+        generation,
+        draft: Box::new(draft),
+        reply_to: None,
+        accepted,
+    });
+    Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
+    let pending = &app.threads.dots.room.as_ref().unwrap().pending_sends[0];
+    assert_eq!(queued.await?, Ok(pending.retry.request));
+    assert_ne!(pending.attempt, pending.retry.request);
+    assert_eq!(pending.message.content.text.as_deref(), Some(text));
+    assert_eq!(pending.message.content.attachments.len(), 1);
     Ok(())
 }

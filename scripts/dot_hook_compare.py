@@ -39,6 +39,7 @@ connected = threading.Event()
 sockets = []
 history = []
 posted = []
+uploads = []
 release_ack = threading.Event()
 colors = {"red": (255, 0, 0), "blue": (0, 0, 255)}
 
@@ -152,7 +153,21 @@ class Mock(http.server.BaseHTTPRequestHandler):
             prefix + "/read": {},
             "/models": {"models": []},
         }.get(path)
-        if path.startswith(prefix + "/files/"):
+        if path == prefix + "/files" and self.command == "POST":
+            from email.parser import BytesParser
+            from email.policy import default
+
+            header = f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode()
+            (part,) = BytesParser(policy=default).parsebytes(header + body).iter_parts()
+            uploads.append(
+                (
+                    part.get_filename(),
+                    part.get_content_type(),
+                    part.get_payload(decode=True),
+                )
+            )
+            data = {"id": f"upload-{len(uploads)}"}
+        elif path.startswith(prefix + "/files/"):
             key = path.split("/")[-1]
             data = {
                 "id": key,
@@ -182,6 +197,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
             message_id = (5, 6, 8, 9)[len(posted) - 1]
             data = message(message_id, request["content"]["text"])
             data.update(account_user_id="viewer", request_id=request["request_id"])
+            if request["content"]["attachments"]:
+                data["content"]["attachments"] = request["content"]["attachments"]
             if "reply_to" in request:
                 data["reply_to"] = request["reply_to"]
                 data["reply_root_message_id"] = "m5"
@@ -189,7 +206,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
                 # Mismatched acknowledgement, and the read replica has no
                 # corresponding row yet. A late live echo follows recovery.
                 data["request_id"] = "wrong-request"
-            if len(posted) == 2:
+            if len(posted) == 2 and not uploads:
                 # Hold the POST response until the live echo can be observed.
                 push_row(data)
                 if not release_ack.wait(8):
@@ -251,8 +268,9 @@ def push_row(row):
     )
 
 
-def run(exe, enabled=False, control=False, sending=False, images=False):
+def run(exe, enabled=False, control=False, sending=False, images=False, upload=False):
     posted.clear()
+    uploads.clear()
     release_ack.clear()
     live.clear()
     connected.clear()
@@ -436,6 +454,12 @@ screen_reader_detection_done = true
             serial += 1
             request = dict(id=call_id or str(serial), method=method, **kwargs)
             channel.sendall(json.dumps(request).encode() + b"\n")
+            if upload:
+                # Keep the PTY draining while the TUI paints upload progress.
+                deadline = now() + channel.gettimeout()
+                while not select.select([channel], [], [], 0)[0]:
+                    assert now() < deadline, method
+                    read(0.05)
             response = json.loads(replies.readline())
             assert response.pop("id") == request["id"]
             return response
@@ -454,7 +478,9 @@ screen_reader_detection_done = true
                 if images:
                     capabilities.append("image.download")
                 if sending:
-                    capabilities.extend(["message.send", "message.send.reply_to"])
+                    capabilities.extend(
+                        ["message.send", "message.send.reply_to", "message.send.image"]
+                    )
                 assert query("initialize", version=1) == {
                     "error": "unsupported_version"
                 }
@@ -546,6 +572,66 @@ screen_reader_detection_done = true
             # Separate the initial retry tick from the subscription snapshot.
             send_ws(sockets[0], subscribed)
             read(0.75)
+            if images or upload:
+                assert "dot-native" not in appchildren + procs(p.pid)
+            if upload:
+                from PIL import Image
+
+                with conn, stream:
+                    assert query(
+                        "message.send", **target, text="never send", images=["a", "b"]
+                    ) == {"error": "invalid_params"}
+                    for n, (key, ext, caption) in enumerate(
+                        [
+                            ("red", "png", None),
+                            ("blue", "jpeg", "  [Image #1]\n原文  "),
+                        ],
+                        1,
+                    ):
+                        path = work / f"dot {n}.{ext}"
+                        Image.new("RGB", (480, 240), colors[key]).save(path)
+                        params = {} if caption is None else {"text": caption}
+                        result = query(
+                            "message.send", **target, images=[str(path)], **params
+                        )
+                        request_id = result["result"]["request_id"]
+                        for _ in range(80):
+                            if len(posted) >= n:
+                                break
+                            read(0.1)
+                        assert len(uploads) == len(posted) == n
+                        name, mime, payload = uploads[-1]
+                        assert (name, mime) == (path.name, "image/" + ext)
+                        with Image.open(io.BytesIO(payload)) as im:
+                            assert im.size == (480, 240)
+                            assert (
+                                max(
+                                    abs(a - b)
+                                    for a, b in zip(im.getpixel((40, 40)), colors[key])
+                                )
+                                <= 2
+                            )
+                        file_id = f"upload-{n}"
+                        assert posted[-1] == {
+                            "request_id": request_id,
+                            "idempotency_token": request_id,
+                            "content": {
+                                "text": caption or "",
+                                "attachments": [{"type": "file", "file_id": file_id}],
+                            },
+                        }
+                        for _ in range(20):
+                            event = receive()
+                            assert not event["origin"].get("push_ids")
+                            msg = event["messages"][-1]
+                            if msg["request_id"] == request_id:
+                                break
+                        assert (
+                            msg["author"] == "self" and msg["request_id"] == request_id
+                        )
+                        assert [f["id"] for f in msg["files"]] == [file_id]
+                    assert query() == selected
+                return
             if images:
                 from PIL import Image
 
@@ -845,7 +931,12 @@ screen_reader_detection_done = true
                 p.sendcontrol("c")
                 time.sleep(0.5)
             p.close(force=True)
-        assert not select.select([listener, controller], [], [], 0)[0]
+            if sys.exc_info()[0] is None:
+                assert not select.select([listener, controller], [], [], 0)[0]
+                if images or upload:
+                    expected = 2 if upload else 0
+                    assert calls["POST", prefix + "/files"] == expected
+                    assert calls["POST", prefix + "/messages"] == expected
         # Plugin polling and account refresh counts vary with wall-clock timing.
         dot_calls = {
             k: v
@@ -869,12 +960,30 @@ screen_reader_detection_done = true
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[3:] not in ([], ["--images"]) or not __debug__:
-        sys.exit("Usage: python3 dot_hook_compare.py BASELINE CANDIDATE [--images]")
+    if (
+        len(sys.argv) < 3
+        or sys.argv[3:] not in ([], ["--images"], ["--upload"])
+        or not __debug__
+    ):
+        sys.exit(
+            "Usage: python3 dot_hook_compare.py BASELINE CANDIDATE [--images|--upload]"
+        )
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server:
         base = "http://127.0.0.1:" + str(server.server_port)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            if sys.argv[3:] == ["--upload"]:
+                run(
+                    str(Path(sys.argv[2]).resolve()),
+                    enabled=True,
+                    control=True,
+                    sending=True,
+                    upload=True,
+                )
+                print(
+                    "UPLOAD PASS: PNG only, JPEG and caption, one upload and one message per call, matching echoes"
+                )
+                sys.exit(0)
             if sys.argv[3:]:
                 run(str(Path(sys.argv[1]).resolve()), images=True)
                 run(
