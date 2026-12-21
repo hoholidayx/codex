@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "md-events"
 path = "src/bin/md-events.rs"
 
+[[bin]]
+name = "dot-native"
+path = "src/bin/dot-native.rs"
+
 [lib]
 name = "codex_tui"
 path = "src/lib.rs"
