@@ -1392,6 +1392,14 @@ impl App {
                     self.chat_widget.finish_rate_limit_recovery();
                 }
                 self.chat_widget.maybe_send_next_queued_input();
+                #[cfg(unix)]
+                if std::env::var("CODEX_DOT_OPEN_PRIMARY").as_deref() == Ok("1") {
+                    self.app_event_tx
+                        .send(AppEvent::Dot(crate::dot::Event::Open(
+                            /*target*/ None,
+                            crate::dot::OpenOrigin::Conversation,
+                        )));
+                }
             }
             Err(err) if self.recover_transport_error(&err) => {}
             Err(err) => {

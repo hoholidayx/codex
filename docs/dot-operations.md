@@ -2,7 +2,7 @@
 
 适用于 macOS arm64 上的个人分支 `codex-dot` 和本机 pi-dots Server。Codex TUI 负责登录、房间、同步和收发，Hook 通过两个 Unix socket 接入 Server。仅使用本机 API 时无需 Pi、Orca 或 VPS Bridge。协议和回环测试见 [Dot TUI Hook](dot-hook.md)。
 
-**2026-12-23 核对**　Codex 已推送的代码基线为 `802e780`，支持手动开房。8787 在用服务为手动模式，TUI 已退出，`disconnected` 符合预期。N4g 托管仅在本地工作树验收，尚未切换在用服务。
+**2026-12-23 核对**　N4g 托管已用自编译 TUI 和回环房间验证，尚未切换在用服务。8787 在用服务为手动模式，TUI 已退出，`disconnected` 符合预期。
 
 ## 先判断是否需要操作
 
@@ -67,9 +67,9 @@ dwarfdump --uuid ../runtime/target/debug/codex
 - `runtime/target/debug/codex` 会被重新链接覆盖。`--version` 无法区分这些开发构建。需要临时图交接时，选含 `536a4b5` 的版本并验证 `message.send.paste`。
 - `runtime/bin/codex-dot` 调用原版对照 `codex-dev`，用于手动诊断官方流程。它与上述手动接入、下方托管共用 WorkSSD 的 `runtime/home` 和 `runtime/cache`，按次运行。系统 `~/.codex`、ChatGPT 内置客户端和全局 PATH 保持原样。
 
-## N4g 托管候选版
+## N4g 托管模式
 
-仅用于两侧都已具备托管能力的工作树。Codex 需要支持 `CODEX_DOT_OPEN_PRIMARY=1` 且离线 `--primary` 对照通过，pi-dots 需要支持 `DOTS_TUI_ROOT`。仅检出上面的代码基线时继续手动接入。
+Codex 需要支持 `CODEX_DOT_OPEN_PRIMARY=1` 且离线 `--primary` 对照通过，pi-dots 需要支持 `DOTS_TUI_ROOT`。使用旧版任一组件时继续手动接入。
 
 先在可见终端完成登录及目录确认并退出。确认旧 Server、Expect 和 TUI 已退出后，才可在 Codex 仓库根目录安装已核对的候选构建，随后启动托管。
 
@@ -85,13 +85,13 @@ dwarfdump --uuid ../runtime/target/debug/codex
 )
 ```
 
-Server 通过 `/usr/bin/expect` 分配 PTY，给子进程设置自动开主房间的变量。状态中的 `pty` 是 Expect PID。启动成功后仍需确认 `ready`。重复 `start` 保留现有模式，TUI 退出后不会自动拉起。
+Server 通过 `/usr/bin/expect` 分配 PTY，给子进程设置自动开主房间的变量。状态中的 `pty` 是 Expect PID。新启动时等本机 Hook 控制握手，远端开房另看 `ready`。重复 `start` 保留现有模式，TUI 退出后不会自动拉起。
 
 ## 故障处理与回退
 
-- **托管一直 waiting**　程序缺失、启动目录错误或 TUI 提前退出时，HTTP 仍可能启动成功。检查日志、可执行文件、工作目录和 UUID。停掉托管后回到手动模式处理交互提示。
+- **托管启动失败**　TUI 在握手前退出或约 5 秒仍未握手，管理命令报错并关闭本次服务。检查日志、可执行文件、工作目录和 UUID。若握手成功但一直 `waiting`，停掉托管后回到手动模式处理交互提示。
 - **断线或请求超时**　重新取环境接入。已交给 TUI 的请求可能已送达，先在房间核实再决定是否重发。Server 重启后用新 HTTP 连接探测。
-- **切换模式或回退**　在原 pi-dots 版本中记录 PID、PTY 和子进程，再执行停止。候选版遇到 PTY 卡住时，状态文件可能先于进程消失。分开执行停止和启动，避免直接 `restart` 造成重叠。
+- **切换模式或回退**　在原 pi-dots 版本中记录 PID、PTY 和子进程，再执行停止。若 PTY 退出超时，`stop` 或 `restart` 会报错，状态文件保留到 Expect 退出。此时即使端口空闲也要等待旧进程退出，管理脚本会拒绝重复启动。
 
 ```sh
 cd /Volumes/WorkSSD/projects/pi/pi_extensions/pi-dots

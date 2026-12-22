@@ -271,7 +271,15 @@ def push_row(row):
     )
 
 
-def run(exe, enabled=False, control=False, sending=False, images=False, upload=False):
+def run(
+    exe,
+    enabled=False,
+    control=False,
+    sending=False,
+    images=False,
+    upload=False,
+    primary=False,
+):
     posted.clear()
     uploads.clear()
     release_ack.clear()
@@ -411,6 +419,8 @@ screen_reader_detection_done = true
                 if a.poll() is None:
                     a.kill()
         assert not select.select([listener, controller], [], [], 0)[0]
+        if primary:
+            env["CODEX_DOT_OPEN_PRIMARY"] = "1"
         p = pexpect.spawn(
             sandbox[0],
             sandbox[1:] + [exe, "--no-daemon", "--no-alt-screen"],
@@ -470,8 +480,12 @@ screen_reader_detection_done = true
         empty = {"result": {"room": None}}
         try:
             # The composer can paint before the embedded coding thread starts.
-            wait_for_screen("for shortcuts")
-            read(5)
+            if primary:
+                wait_for_screen("N1A-MOCK-ROOM")
+                read(0.5)
+            else:
+                wait_for_screen("for shortcuts")
+                read(5)
             if control:
                 channel, _ = controller.accept()
                 channel.settimeout(2)
@@ -495,15 +509,19 @@ screen_reader_detection_done = true
                 assert query("initialize", version=2) == {
                     "result": {"version": 2, "capabilities": capabilities}
                 }
-                assert query() == empty
-            p.sendcontrol("u")
-            read(0.25)
-            p.send("/dot")
-            read(0.5)
-            wait_for_screen("open your Dot")
-            assert not select.select([listener], [], [], 0)[0], "connected before /dot"
-            p.send("\r")
-            read(3)
+                if not primary:
+                    assert query() == empty
+            if not primary:
+                p.sendcontrol("u")
+                read(0.25)
+                p.send("/dot")
+                read(0.5)
+                wait_for_screen("open your Dot")
+                assert not select.select([listener], [], [], 0)[0], (
+                    "connected before /dot"
+                )
+                p.send("\r")
+                read(3)
             wait_for_screen("N1A-MOCK-ROOM")
             check_transcript(1)
             assert connected.is_set()
@@ -1031,16 +1049,25 @@ screen_reader_detection_done = true
 if __name__ == "__main__":
     if (
         len(sys.argv) < 3
-        or sys.argv[3:] not in ([], ["--images"], ["--upload"])
+        or sys.argv[3:] not in ([], ["--images"], ["--upload"], ["--primary"])
         or not __debug__
     ):
         sys.exit(
-            "Usage: python3 dot_hook_compare.py BASELINE CANDIDATE [--images|--upload]"
+            "Usage: python3 dot_hook_compare.py BASELINE CANDIDATE [--images|--upload|--primary]"
         )
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server:
         base = "http://127.0.0.1:" + str(server.server_port)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            if sys.argv[3:] == ["--primary"]:
+                run(
+                    str(Path(sys.argv[2]).resolve()),
+                    enabled=True,
+                    control=True,
+                    primary=True,
+                )
+                print("PRIMARY PASS: opened without typing /dot")
+                sys.exit(0)
             if sys.argv[3:] == ["--upload"]:
                 run(
                     str(Path(sys.argv[2]).resolve()),

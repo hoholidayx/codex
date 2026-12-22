@@ -1,6 +1,6 @@
 # Dot TUI Hook · 有序图片与临时文件交接
 
-2026-12-22，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
+2026-12-23，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
 
 日常启停、故障排查和回退见 [Codex Dot 本机运维](dot-operations.md)。
 
@@ -13,6 +13,16 @@
 [控制通道](../codex-rs/tui/src/app/dots/hook_control.rs) 将本轮原文、有序本地图片和可选引用转换成 Unix 专用的 [HookSend](../codex-rs/tui/src/dot/mod.rs)。TUI 在派发时核对前台和手动草稿。外部引用按官方 `Room::reply_parent` 查找主列表或已载入回复线程中的目标，再用 `Room::can_send_reply` 判断是否可引用，避免无效目标进入重试草稿。TUI 从输入框生成图注，Hook 直接使用传入的原文。两者通过 [App::enqueue_dot_message](../codex-rs/tui/src/app/dots/sending.rs) 同步入队，Hook 只取本次追加的队列项 ID。登录、发送、确认和恢复均由官方代码处理。
 
 ## 启用
+
+### N4g 托管启动
+
+默认仍在终端用 `/dot` 或 `/agents`。仅给受管进程设置 `CODEX_DOT_OPEN_PRIMARY=1`。TUI 首次启动建立本地会话后，[启动回调](../codex-rs/tui/src/app/session_lifecycle.rs) 派发与 `/dot` 相同的 `Event::Open(None, OpenOrigin::Conversation)`。官方 `tui_dots` 开关、登录、选房、同步及已读行为仍生效。开房不提交聊天消息。该变量独立于 socket 设置，不要全局导出。
+
+pi-dots 的 Server 使用 `--no-daemon --enable tui_dots` 和独立 PTY。按下方步骤编译后，在 `codex-rs` 下执行 `install -m 755 "$CARGO_TARGET_DIR/debug/codex" "$CODEX_DOT_RUNTIME/bin/codex-dot-managed"`。手动模式和官方程序无需替换。
+
+2026-12-23 回环验收使用 arm64 构建 `B12BA184-445B-3657-922B-BFB1DAF4BD62`。`--primary` 未输入 `/dot` 即打开主房间，验证控制、事件、停放、恢复和重连，消息提交为零。与 pi-dots `1c83f82` 另测托管 Chat、原生图片发送、SSE 来图、下载及切回手动模式。测试使用合成账号，未切换在用服务。
+
+### 手动配置通道
 
 由本机接收方先在用户私有目录创建 Unix stream 监听 socket。给该次 TUI 进程按需设置两个 socket 的绝对路径。未设置或使用相对路径会关闭对应通道。两个 socket 填相同路径时只使用事件通道。接收端负责清理 socket 文件。
 
@@ -165,6 +175,7 @@ v2 增加视图失活帧，接收端需识别两种事件。仅支持 v1 时使�
   just test -p codex-tui --locked --retries 0 -E 'test(app::dots::) | test(dot::)'
   just test -p codex-tui --locked --retries 0
   python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex"
+  python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex" --primary
   python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex" --images
   python3 -IB ../scripts/dot_hook_compare.py "$CODEX_DOT_RUNTIME/bin/codex-dev" "$CARGO_TARGET_DIR/debug/codex" --upload
 )
