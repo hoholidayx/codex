@@ -166,7 +166,9 @@ class Mock(http.server.BaseHTTPRequestHandler):
                     part.get_payload(decode=True),
                 )
             )
-            if part.get_filename() != "reject.png":
+            if part.get_filename() == "blue 2.jpeg" and len(uploads) == 5:
+                assert release_ack.wait(10)
+            if part.get_filename() != "reject.png" or len(uploads) == 7:
                 data = {"id": f"upload-{len(uploads)}"}
         elif path.startswith(prefix + "/files/"):
             key = path.split("/")[-1]
@@ -203,7 +205,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
             if "reply_to" in request:
                 data["reply_to"] = request["reply_to"]
                 data["reply_root_message_id"] = "m5"
-            if len(posted) == 4:
+            if len(posted) == 4 and not uploads:
                 # Mismatched acknowledgement, and the read replica has no
                 # corresponding row yet. A late live echo follows recovery.
                 data["request_id"] = "wrong-request"
@@ -299,7 +301,7 @@ def run(exe, enabled=False, control=False, sending=False, images=False, upload=F
         ]
         work = Path(td) / "work"
         work.mkdir()
-        home = Path(td) / "home"
+        home = Path(td).resolve() / "home"
         home.mkdir()
         env = {
             "HOME": td,
@@ -480,7 +482,12 @@ screen_reader_detection_done = true
                     capabilities.append("image.download")
                 if sending:
                     capabilities.extend(
-                        ["message.send", "message.send.reply_to", "message.send.image"]
+                        [
+                            "message.send",
+                            "message.send.reply_to",
+                            "message.send.image",
+                            "message.send.paste",
+                        ]
                     )
                 assert query("initialize", version=1) == {
                     "error": "unsupported_version"
@@ -513,9 +520,10 @@ screen_reader_detection_done = true
                     }
                 target = {"room_id": room, "generation": identity["generation"]}
                 if not sending:
-                    assert query("message.send", **target, text="forbidden") == {
-                        "error": "unknown_method"
-                    }
+                    for method in ("message.send", "message.send.paste"):
+                        assert query(method, **target, text="forbidden") == {
+                            "error": "unknown_method"
+                        }
                 assert query() == selected
                 if not images:
                     assert query("image.download", **target, file_id="red") == {
@@ -643,21 +651,56 @@ screen_reader_detection_done = true
                             msg["author"] == "self" and msg["request_id"] == request_id
                         )
                         assert [f["id"] for f in msg["files"]] == ids
+                    assert not list(Path(td).glob("codex-clipboard-*"))
                     reject = work / "reject.png"
+                    assert query(
+                        "message.send.paste", **target, images=[str(reject)]
+                    ) == {"error": "image_unavailable"}
                     reject.write_bytes(red.read_bytes())
                     result = query(
-                        "message.send",
+                        "message.send.paste",
                         **target,
                         images=[str(blue), str(reject)],
                         text="keep both",
                     )
-                    assert result["result"]["request_id"]
+                    request_id = result["result"]["request_id"]
+                    # Release the caller's paths and connection during upload.
+                    blue.unlink()
+                    reject.unlink()
+                    replies.close()
+                    channel.close()
+                    release_ack.set()
                     wait_for_screen("Could not upload image 2")
+                    assert len(posted) == 3
                     assert [item[0] for item in uploads[-2:]] == [
                         blue.name,
                         reject.name,
                     ]
-                    assert query() == selected
+                    p.send("\r")  # Submit the official restored draft.
+                    for _ in range(80):
+                        if len(posted) == 4:
+                            break
+                        read(0.1)
+                    assert len(posted) == 4 and uploads[-1] == uploads[-2]
+                    assert posted[-1]["request_id"] == request_id
+                    assert posted[-1]["content"] == {
+                        "text": "keep both",
+                        "attachments": [
+                            {"type": "file", "file_id": "upload-5"},
+                            {"type": "file", "file_id": "upload-7"},
+                        ],
+                    }
+                    read(0.5)
+                    assert len(list(Path(td).glob("codex-clipboard-*"))) == 2
+                    p.sendcontrol("c")
+                    read(1)
+                    p.send("/quit")
+                    read(0.4)
+                    p.send("\r")
+                    p.expect(pexpect.EOF, timeout=15)
+                    p.close()
+                    assert p.exitstatus == 0
+                    assert not list(Path(td).glob("codex-clipboard-*"))
                 return
             if images:
                 from PIL import Image
@@ -961,8 +1004,8 @@ screen_reader_detection_done = true
             if sys.exc_info()[0] is None:
                 assert not select.select([listener, controller], [], [], 0)[0]
                 if images or upload:
-                    assert calls["POST", prefix + "/files"] == (6 if upload else 0)
-                    assert calls["POST", prefix + "/messages"] == (3 if upload else 0)
+                    assert calls["POST", prefix + "/files"] == (7 if upload else 0)
+                    assert calls["POST", prefix + "/messages"] == (4 if upload else 0)
         # Plugin polling and account refresh counts vary with wall-clock timing.
         dot_calls = {
             k: v
@@ -1007,7 +1050,7 @@ if __name__ == "__main__":
                     upload=True,
                 )
                 print(
-                    "UPLOAD PASS: single images, ordered pair, matching echoes, no partial send on second upload failure"
+                    "UPLOAD PASS: paths, ordered pair, paste, draft retry and cleanup"
                 )
                 sys.exit(0)
             if sys.argv[3:]:

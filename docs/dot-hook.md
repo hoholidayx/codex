@@ -1,4 +1,4 @@
-# Dot TUI Hook · H3c-2 多图发送
+# Dot TUI Hook · 有序图片与临时文件交接
 
 2026-12-22，个人分支 `codex-dot`，上游对照 `f3db171`。仅 Unix 交互式 TUI。用户仍在终端使用 `/dot`、`/agents`。不启动独立的 Dot 协议进程，也不改变 App Server 方法。
 
@@ -21,7 +21,7 @@
 | `CODEX_DOT_CONTROL_SOCKET` | TUI 构造 Dot 状态时，允许在开房前握手 | 控制 v2，默认只读 |
 | `CODEX_DOT_ALLOW_SEND=1` | 与控制通道同时生效 | 允许当前控制端向已展示的前台房间发送文字、引用回复或一组图片 |
 
-每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3c2` 是直接编译的实验 CLI。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
+每条连接只尝试一次，失败或断开后 TUI 继续运行，需重新启动实验 TUI 才能重新连接。WorkSSD 上的 `runtime/bin/codex-dot-hook-h3c2` 可用于下方只读示例。临时文件交接请改用支持 `message.send.paste` 的新版构建。使用时明确指定实验 Home 和缓存，否则遵循 Codex 自身的默认目录规则。下面是已有独立登录和接收端时的手动启动示例。真实房间会触发官方联网行为。
 
 ```sh
 root=/Volumes/WorkSSD/projects/codex/runtime
@@ -40,7 +40,7 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 
 ```jsonl
 {"id":"1","method":"initialize","version":2}
-{"id":"1","result":{"version":2,"capabilities":["room.current","message.send","message.send.reply_to","message.send.image"]}}
+{"id":"1","result":{"version":2,"capabilities":["room.current","message.send","message.send.reply_to","message.send.image","message.send.paste"]}}
 {"id":"2","method":"room.current"}
 {"id":"2","result":{"room":{"dot_id":"dot","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8"}}}
 {"id":"3","method":"message.send","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","text":"第一行\n第二行"}
@@ -72,6 +72,20 @@ CODEX_HOME="$root/hook/home" XDG_CACHE_HOME="$root/hook/cache" \
 - 返回官方队列中的 `retry.request`，图片任务的 `attempt` 只在本地标记上传尝试。入队时可能还没有读文件。等到 H2 本人回显带上文件 ID 再清理本地图片，失败后若要用官方草稿重试，保留原文件。重试期间更换文件可能改变请求 ID，H2 透传最终本人回显中的实际 ID。
 - H3c-2 将路径按原顺序放入一条草稿。官方逐张上传，全部成功后提交一条消息。任一项格式错误时整条返回 `invalid_params`。入队后的上传失败仍由 TUI 处理，已上传的文件可能留在服务端。
 - H3c-1 与 H3c-2 共用 `message.send.image` 标记。回退到 `runtime/bin/codex-dot-hook-h3c1` 仅支持单图，多图返回 `invalid_params`。旧版 H3c-1 仍有 4096 字节的控制请求行上限。
+
+### 临时文件交给官方 PastedImages
+
+本次在 `69132d1` 上增加可选方法 `message.send.paste`。仍用控制 v2、原发送开关和同一队列。旧 TUI 会返回 `unknown_method`，调用方不能把临时路径自动改用 `message.send` 重发。本轮使用下方离线构建的 `runtime/target/debug/codex`（arm64 UUID `BFD56217-A2C4-3A98-8E70-80FA1DAC7248`），原 `runtime/bin/codex-dot-hook-h3c2` 未替换。调试构建会随下一次编译变化。
+
+```jsonl
+{"id":"8","method":"message.send.paste","room_id":"room","generation":"1e61e9ea-9e7c-4ee0-be9b-3bba6fb49be8","images":["/tmp/first.jpeg","/tmp/second.png"],"text":"请按顺序比较"}
+```
+
+- 长期有效的路径继续用 `message.send`。短期输入文件用 `message.send.paste`，在控制任务的阻塞线程中依次交给 [PastedImages::copy](../codex-rs/tui/src/clipboard_paste.rs)。副本保留原文件名供上传。复制失败返回 `image_unavailable`，整组不入队。请求成功返回 `request_id` 后可删除调用方的暂存文件。未收到控制响应时，HTTP 取消或超时本身无法确认交接。
+- 两种入口都为可恢复草稿补齐官方图片占位和 `TextElement` 范围。首次发送仍使用原文。缺少范围时，[输入框提交](../codex-rs/tui/src/bottom_pane/chat_composer/attachment_state.rs)会丢弃对应图片。恢复草稿后按回车沿用官方图注、上传和重试规则。
+- 副本归 TUI 会话所有。控制连接断开、上传结束、草稿放弃都不会立即清理，较早复制成功但后续步骤失败的文件也可能留到退出。[正常退出](../codex-rs/tui/src/app/startup.rs) 统一清理。强制终止可能残留。仅为临时来源使用该方法。
+- 离线验证使用 `--upload`，先验普通路径不复制，再验证缺失源文件和双图交接。收到回执后删除两张源图、关闭控制通道，模拟第二张上传失败。手动重试只重传第二张，原请求 ID 和图片顺序保持，最终只提交一条，正常退出后临时副本为零。另用原生粘贴对照和普通路径重试复测。脚本使用解析后的临时 Home，避免 macOS 将 `/tmp` 与 `/private/tmp` 判为不同目录。自检时重新运行 `--upload`、`--images` 和 97 项 Dot 测试均通过。
+- 2026-12-22，pi-dots 编辑接口通过上面的实验构建向真实主房间提交三条消息。退出后只读重开房间，四份合成输入均可按本人回显的附件 ID 下载，尺寸、左右色块与双图顺序正确。首次要求精确保色，Dot 直接引用并仅回复文字，表示无法读取原文件。另两次允许按预览重绘，双图与单图均收到直接引用和一张新 PNG。验证了发送端交接和回图归属，接收端精确读图仍未证实。正常退出后测试临时目录内没有粘贴副本。
 
 ## H3b 按需下载房间图片
 

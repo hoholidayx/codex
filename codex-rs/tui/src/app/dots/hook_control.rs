@@ -10,6 +10,7 @@ use crate::dot::transport::Client;
 use crate::dot::transport::MAX_IMAGES;
 use crate::dot::transport::ReplyTo;
 use crate::tui::Tui;
+use codex_protocol::user_input::TextElement;
 use serde_json::Value;
 use serde_json::json;
 use std::io;
@@ -147,6 +148,7 @@ async fn serve(
                                 "message.send",
                                 "message.send.reply_to",
                                 "message.send.image",
+                                "message.send.paste",
                             ]);
                         }
                         json!({"id":id,"result":{"version":2,"capabilities":capabilities}})
@@ -173,10 +175,12 @@ async fn serve(
                             Err(reason) => json!({"id":id,"error":reason}),
                         }
                     }
-                    Some("message.send") if send => match dispatch(&req, &room).await {
-                        Ok(request) => json!({"id":id,"result":{"request_id":request}}),
-                        Err(reason) => json!({"id":id,"error":reason}),
-                    },
+                    Some("message.send" | "message.send.paste") if send => {
+                        match dispatch(&req, &room).await {
+                            Ok(request) => json!({"id":id,"result":{"request_id":request}}),
+                            Err(reason) => json!({"id":id,"error":reason}),
+                        }
+                    }
                     _ => json!({"id":id,"error":"unknown_method"}),
                 }
             }
@@ -253,7 +257,7 @@ async fn dispatch(
         }
         _ => return Err("invalid_params"),
     };
-    let draft = crate::chatwidget::create_initial_user_message(text, images, vec![])
+    let mut draft = crate::chatwidget::create_initial_user_message(text, images, vec![])
         .ok_or("invalid_params")?;
     // Do not silently turn an invalid quote or an attachment into plain text.
     let reply_to = match req.get("reply_to") {
@@ -264,18 +268,28 @@ async fn dispatch(
     if req.get("attachments").is_some() || req.get("files").is_some() {
         return Err("invalid_params");
     }
+    let tx = room.borrow().as_ref().ok_or("stale_room")?.dispatch.clone();
+    // The official draft can outlive both the caller's files and the control connection.
+    if req["method"] == "message.send.paste" {
+        let pasted = tx.pasted_images.clone();
+        draft = tokio::task::spawn_blocking(move || {
+            for image in &mut draft.local_images {
+                image.path = pasted.copy(std::fs::File::open(&image.path)?, &image.path)?;
+            }
+            Ok::<_, io::Error>(draft)
+        })
+        .await
+        .map_err(|_| "unavailable")?
+        .map_err(|_| "image_unavailable")?;
+    }
     let (accepted, queued) = oneshot::channel();
-    room.borrow()
-        .as_ref()
-        .ok_or("stale_room")?
-        .dispatch
-        .send(AppEvent::Dot(Event::HookSend(HookSend {
-            room: key.to_owned(),
-            generation,
-            draft: Box::new(draft),
-            reply_to,
-            accepted,
-        })));
+    tx.send(AppEvent::Dot(Event::HookSend(HookSend {
+        room: key.to_owned(),
+        generation,
+        draft: Box::new(draft),
+        reply_to,
+        accepted,
+    })));
     queued.await.map_err(|_| "unavailable")?
 }
 
@@ -332,12 +346,22 @@ impl HookSend {
         };
         // TUI dispatch is synchronous. Only the newly appended entry belongs to this call.
         let index = room.pending_sends.len();
-        // The control text has no composer placeholders. Preserve its whitespace.
+        // A restored composer prunes attachments without owned placeholder spans.
+        // Keep the original control text separate from the editable draft.
+        let mut draft = (*self.draft).clone();
+        for image in &draft.local_images {
+            let start = draft.text.len();
+            draft.text.push_str(&image.placeholder);
+            draft.text_elements.push(TextElement::new(
+                (start..draft.text.len()).into(),
+                Some(image.placeholder.clone()),
+            ));
+        }
         app.enqueue_dot_message(
             tui,
             server,
             self.room.clone(),
-            ((*self.draft).clone(), self.draft.text.clone()),
+            (draft, self.draft.text.clone()),
             reply,
             None,
         );
