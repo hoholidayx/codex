@@ -2,7 +2,7 @@
 
 适用于 macOS arm64 上的个人分支 `codex-dot` 和本机 pi-dots Server。Codex TUI 负责登录、房间、同步和收发，Hook 通过两个 Unix socket 接入 Server。仅使用本机 API 时无需 Pi、Orca 或 VPS Bridge。协议和回环测试见 [Dot TUI Hook](dot-hook.md)。
 
-**2026-12-23 核对**　N4g 托管已用自编译 TUI 和回环房间验证，尚未切换在用服务。8787 在用服务为手动模式，TUI 已退出，`disconnected` 符合预期。
+**2026-12-23 核对**　8787 已启用 N4g 托管模式。pi-dots Server `1c83f82` 配合 Codex `e0856a3`，真实主房间 Chat 和原生图片收发通过。保留托管 TUI，未配置开机自启。恢复服务时按下方托管步骤指定 `DOTS_TUI_ROOT`。
 
 ## 先判断是否需要操作
 
