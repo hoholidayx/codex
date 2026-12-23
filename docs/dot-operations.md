@@ -89,6 +89,7 @@ Server 通过 `/usr/bin/expect` 分配 PTY，给子进程设置自动开主房�
 
 ## 故障处理与回退
 
+- **Orca 会话结束后 8787 停止监听**　旧版 Server 和托管 TUI 会继承 Orca 的进程树标记，`nohup` 和独立进程组仍可能被一并回收。[pi-dots `34c7aed`](https://github.com/hoholidayx/pi-dots/commit/34c7aed797d8f48a0924714bf2d76f987e761232) 在新建后台 Server 时移除 `ORCA_PROVIDER_TREE`。若 `status` 显示 `stopped`，按上方托管命令启动。待发起会话结束后，在独立终端复查 PID、PTY 和 `/health`。正在运行的旧进程不会因更新脚本改变环境。
 - **托管启动失败**　TUI 在握手前退出或约 5 秒仍未握手，管理命令报错并关闭本次服务。检查日志、可执行文件、工作目录和 UUID。若握手成功但一直 `waiting`，停掉托管后回到手动模式处理交互提示。
 - **断线或请求超时**　重新取环境接入。已交给 TUI 的请求可能已送达，先在房间核实再决定是否重发。Server 重启后用新 HTTP 连接探测。
 - **切换模式或回退**　在原 pi-dots 版本中记录 PID、PTY 和子进程，再执行停止。若 PTY 退出超时，`stop` 或 `restart` 会报错，状态文件保留到 Expect 退出。此时即使端口空闲也要等待旧进程退出，管理脚本会拒绝重复启动。
